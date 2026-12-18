@@ -1,58 +1,58 @@
 # Aero
 
-**Настольный клиент для Codex, GitHub Copilot и Claude Code на Windows.** Ведите чаты в папке проекта или без проекта, прикладывайте файлы и просматривайте Git-изменения рядом с диалогом. Aero подключается к агентам через [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) и хранит историю локально.
+**A Windows desktop client for Codex, GitHub Copilot, and Claude Code.** Chat with or without a project folder, attach files, and review Git changes alongside the conversation. Aero connects to agents through the [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) and keeps chat history on your device.
 
-[![Последний релиз](https://img.shields.io/github/v/release/ALFARD777/aero)](https://github.com/ALFARD777/aero/releases/latest)
-[![Сборка Windows](https://github.com/ALFARD777/aero/actions/workflows/windows.yml/badge.svg)](https://github.com/ALFARD777/aero/actions/workflows/windows.yml)
-[![Лицензия MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/ALFARD777/aero)](https://github.com/ALFARD777/aero/releases/latest)
+[![Windows build](https://github.com/ALFARD777/aero/actions/workflows/windows.yml/badge.svg)](https://github.com/ALFARD777/aero/actions/workflows/windows.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**[Скачать для Windows x64](https://github.com/ALFARD777/aero/releases/latest)** · [Руководство](docs/guide.md) · [Сообщить о проблеме](https://github.com/ALFARD777/aero/issues/new)
+**[Download for Windows x64](https://github.com/ALFARD777/aero/releases/latest)** · [User guide](docs/guide.md) · [Report an issue](https://github.com/ALFARD777/aero/issues/new)
 
-![Aero: список проектов и чатов, переписка и поле ввода](docs/screenshots/workspace.png)
+![Aero showing the project and chat list, a conversation, and the message composer](docs/screenshots/workspace.png)
 
 <details>
-<summary>Панель Git рядом с чатом</summary>
+<summary>Git changes alongside the conversation</summary>
 
-![Aero: панель Git с изменениями в файле notes.md](docs/screenshots/git-panel.png)
+![Aero showing the Git diff for notes.md](docs/screenshots/git-panel.png)
 
 </details>
 
-## Возможности
+## Features
 
-- **Агенты.** Готовые профили для Codex, GitHub Copilot и Claude Code. Первый чат нового проекта наследует последнего использованного агента, модель и параметры его сессии. В существующих чатах эти настройки сохраняются отдельно. Своего агента с поддержкой ACP v1 поверх stdio можно добавить в **Настройки → Агенты**.
-- **Чаты.** Поиск по переписке, архив, отдельные черновики и очередь сообщений. Точки слева позволяют перейти к отправленным сообщениям. Aero автоматически сжимает контекст длинных диалогов; это также можно сделать вручную в меню **Контекст → Сжать контекст**. Переписка при этом сохраняется.
-- **Вложения.** Добавляйте файлы кнопкой **+**, перетаскивайте их в чат, вставляйте скриншоты из буфера обмена или отправляйте только нужные строки текстового файла.
-- **Git.** Значок ветки открывает изменения активного проекта рядом с чатом: справа в широком окне, снизу в узком. Файлы сгруппированы по состоянию; выберите файл, чтобы увидеть diff с подсветкой добавлений и удалений. Панель обновляется автоматически и не меняет репозиторий; для неё нужен Git в `PATH`.
-- **Инструменты.** В настройках можно подключить локальные и удалённые [MCP-серверы](https://modelcontextprotocol.io/). Если агент поддерживает дочерние сессии ACP, Aero покажет работу субагентов в отдельной панели.
-- **Скиллы.** В **Настройки → Скиллы** можно импортировать `SKILL.md` с диска или из публичного репозитория GitHub. Библиотека общая для всех агентов Aero.
-- **Интерфейс.** Тёмная тема независимо от темы Windows, русский и английский языки, настройка масштаба и акцентного цвета, уведомления о завершении работы агентов в Windows.
+- **Agents.** Built-in profiles for Codex, GitHub Copilot, and Claude Code. The first chat in a new project inherits your most recently used agent, model, and session settings. Existing chats keep their own settings. Add any agent that supports ACP v1 over stdio in **Settings → Agents**.
+- **Chats.** Search conversations, archive chats, and keep a separate draft and message queue in each chat. Use the dots beside the conversation to jump to sent messages. Aero can compact long conversations automatically or through **Context → Compact context** without removing messages from the chat history.
+- **Attachments.** Use the **+** button, drag files into the composer, paste screenshots, or send only the relevant lines of a text file.
+- **Git.** The branch icon opens a read-only panel for the active project, on the right in wide windows or below the chat in narrow ones. Select a changed file to see highlighted additions and deletions. The panel refreshes automatically and requires Git in `PATH`.
+- **Tools.** Connect local or remote [MCP servers](https://modelcontextprotocol.io/) in Settings. If the agent supports ACP child sessions, Aero shows subagent activity in a separate panel.
+- **Skills.** Import a `SKILL.md` file from disk or a public GitHub repository in **Settings → Skills**. All agents share the same library.
+- **Interface.** A dark theme independent of the Windows theme, English and Russian languages, adjustable zoom and accent color, and Windows notifications when agents finish.
 
-## Быстрый старт на Windows
+## Quick start on Windows
 
-1. На странице [последнего релиза](https://github.com/ALFARD777/aero/releases/latest) скачайте `Aero-*-windows-x64-setup.exe` для Windows 10 или 11 x64. Установщик не требует прав администратора и добавляет Aero в меню «Пуск». Для запуска без установки распакуйте архив `Aero-*-windows-x64-portable.zip` и откройте `aero.exe`. Обе сборки не подписаны, поэтому Windows может показать предупреждение SmartScreen.
-2. Установите [Node.js](https://nodejs.org/) и убедитесь, что `npm` и `npx` доступны в `PATH`: они нужны для встроенных профилей агентов и не входят в установщик.
-3. Создайте чат без проекта (`Ctrl+Shift+N`) или откройте папку проекта (`Ctrl+O`). Выберите агента и отправьте сообщение. При первом подключении `npx` загрузит пакет агента.
-4. Если агент попросит войти, следуйте подсказкам в чате. Доступ к моделям и квоты зависят от вашего аккаунта у провайдера.
+1. Download `Aero-*-windows-x64-setup.exe` from the [latest release](https://github.com/ALFARD777/aero/releases/latest) for Windows 10 or 11 x64. The installer adds Aero to the Start menu and does not require administrator rights. To run without installing, extract `Aero-*-windows-x64-portable.zip` and open `aero.exe`. Both builds are unsigned, so Windows SmartScreen may show a warning.
+2. Install [Node.js](https://nodejs.org/) and make sure `npm` and `npx` are in `PATH`. The built-in agent profiles require them; the installer does not include them.
+3. Start a chat without a project (`Ctrl+Shift+N`) or open a project folder (`Ctrl+O`). Choose an agent and send a message. The first time you connect, `npx` downloads the agent package.
+4. If the agent asks you to sign in, follow the prompts in the chat. Model access and quotas depend on your provider account.
 
-Значок папки рядом с поиском открывает меню **Открыть проект…** и список недавних закрытых проектов. Чтобы скрыть проект, не удаляя его чаты, щёлкните правой кнопкой по его названию и выберите **Закрыть проект**. Проект можно снова открыть из меню даже после перезапуска Aero.
+The folder icon next to Search opens the project menu, including recently closed projects. To hide a project without deleting its chats, right-click its name and choose **Close project**. You can reopen it from the menu even after restarting Aero.
 
-| Горячая клавиша | Действие |
+| Shortcut | Action |
 | --- | --- |
-| `Ctrl+O` | Открыть папку проекта |
-| `Ctrl+N` | Создать чат в текущем проекте или без проекта, если ни один не выбран |
-| `Ctrl+Shift+N` | Создать чат без проекта; рабочая папка — домашняя папка пользователя |
-| `Ctrl+F` | Искать по названиям чатов и сообщениям |
-| `Ctrl+G` | Открыть историю чатов, включая архив |
-| `Ctrl+Shift+G` | Открыть или закрыть панель Git |
-| `Enter` / `Shift+Enter` | Отправить сообщение / вставить новую строку |
+| `Ctrl+O` | Open a project folder |
+| `Ctrl+N` | Start a chat in the selected project, or without a project if none is selected |
+| `Ctrl+Shift+N` | Start a chat without a project, using your home directory |
+| `Ctrl+F` | Search chat titles and messages |
+| `Ctrl+G` | Open chat history, including archived chats |
+| `Ctrl+Shift+G` | Toggle the Git panel |
+| `Enter` / `Shift+Enter` | Send a message / insert a new line |
 
-Подробности: [вход и свои агенты](docs/guide.md#профили-агентов-и-вход), [MCP и OAuth](docs/guide.md#подключение-mcp), [работа с чатами и контекстом](docs/guide.md#история-и-управление).
+See the user guide for [agent profiles and sign-in](docs/guide.md#agent-profiles-and-sign-in), [MCP and OAuth](docs/guide.md#connecting-mcp-servers), and [chat history and context](docs/guide.md#chat-history-and-controls).
 
-## Сборка из исходников
+## Build from source
 
-Для сборки на 64-битной Windows нужны [Rustup](https://rustup.rs/) и 64-битный MinGW-w64 (например, [WinLibs](https://github.com/brechtsanders/winlibs_mingw/releases)). Добавьте каталог `bin` MinGW-w64 в `PATH`, чтобы PowerShell находил `gcc`, `as`, `dlltool` и `windres`.
+On 64-bit Windows, install [Rustup](https://rustup.rs/) and 64-bit MinGW-w64, such as [WinLibs](https://github.com/brechtsanders/winlibs_mingw/releases). Add the MinGW-w64 `bin` directory to `PATH` so PowerShell can find `gcc`, `as`, `dlltool`, and `windres`.
 
-Из корня проекта выполните:
+Run these commands from the repository root:
 
 ```powershell
 rustup toolchain install stable-x86_64-pc-windows-gnu
@@ -60,26 +60,26 @@ cargo +stable-x86_64-pc-windows-gnu build --locked --release
 .\target\release\aero.exe
 ```
 
-Для разработки можно запустить `cargo +stable-x86_64-pc-windows-gnu run`. Для тестов — `cargo +stable-x86_64-pc-windows-gnu test --locked`; интеграционные проверки ACP требуют Node.js.
+Use `cargo +stable-x86_64-pc-windows-gnu run` for development and `cargo +stable-x86_64-pc-windows-gnu test --locked` to run the tests. The ACP integration tests require Node.js.
 
-### Сборка установщика
+### Build the installer
 
-После `build --release` скомпилируйте `installer\Aero.iss` в [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 или новее. Для стандартной установки Inno Setup команда из корня проекта:
+After building the release executable, compile `installer\Aero.iss` with [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 or later. For a standard Inno Setup installation, run this from the repository root:
 
 ```powershell
 & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" .\installer\Aero.iss
 ```
 
-Готовый `Aero-*-windows-x64-setup.exe` появится в `target\installer`. Удаление Aero через параметры Windows не удаляет локальную историю и настройки.
+The installer, `Aero-*-windows-x64-setup.exe`, appears in `target\installer`. Uninstalling Aero from Windows Settings does not remove local chat history or settings.
 
-## Где хранятся данные
+## Local data
 
-В Windows Aero по умолчанию использует каталог `%LOCALAPPDATA%\Aero\data`. История и черновики хранятся в `workspace.json`, настройки MCP — в `mcp.json`. Чтобы использовать другой каталог, задайте `AERO_DATA_DIR` перед запуском. Не публикуйте эти файлы: они могут содержать переписку, локальные пути и вручную введённые параметры подключения.
+On Windows, Aero uses `%LOCALAPPDATA%\Aero\data` by default. It stores chat history and drafts in `workspace.json` and MCP configuration in `mcp.json`. To use another directory, set `AERO_DATA_DIR` before starting Aero. Do not share these files: they may contain conversations, local paths, and connection settings you entered manually.
 
-Aero хранит историю локально, но при работе передаёт выбранному агенту сообщения и вложения. Учитывайте правила провайдера при работе с приватным кодом и подключайте только доверенные агенты и MCP-серверы.
+Aero keeps chat history locally but sends messages and attachments to the selected agent. Review your provider's policy before working with private code, and connect only agents and MCP servers you trust.
 
-Скиллы хранятся в подкаталоге `skills` каталога данных. Импортируйте папку, если вместе с `SKILL.md` нужны шаблоны, скрипты или другие файлы. Для GitHub подойдёт ссылка на репозиторий, папку или сам `SKILL.md`; для загрузки нужен Git в `PATH`. Aero передаёт агенту список скиллов в следующем сообщении, а агент читает нужные файлы с учётом своих разрешений. Импорт сам по себе не запускает скрипты; добавляйте скиллы только из доверенных источников.
+Aero stores skills in the `skills` subdirectory of its data directory. Import the whole folder if a skill uses templates, scripts, or other bundled files. For GitHub imports, you can link to the repository, the folder, or `SKILL.md`; Git must be in `PATH`. Aero sends the skill list with the next message, and the agent reads skill files according to its own permissions. Importing a skill does not run its scripts.
 
-## Лицензия
+## License
 
-Код Aero распространяется по [лицензии MIT](LICENSE). Встроенные шрифты [Inter](assets/fonts/OFL-Inter.txt) и [JetBrains Mono](assets/fonts/OFL-JetBrainsMono.txt) распространяются по SIL Open Font License.
+Aero is available under the [MIT License](LICENSE). The bundled [Inter](assets/fonts/OFL-Inter.txt) and [JetBrains Mono](assets/fonts/OFL-JetBrainsMono.txt) fonts use the SIL Open Font License.

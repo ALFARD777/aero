@@ -1,32 +1,30 @@
-# Руководство по Aero
+# Aero user guide
 
-[На главную](../README.md)
+[Back to the README](../README.md)
 
-## Профили агентов и вход
+## Agent profiles and sign-in
 
-Для встроенных профилей нужен Node.js с npm и `npx` в `PATH`. Откройте папку проекта или создайте чат без проекта (`Ctrl+Shift+N`): Aero автоматически подключит агента выбранного чата. При первом запуске профиля `npx` загрузит его пакет.
+The built-in profiles require Node.js with `npm` and `npx` in `PATH`. Open a project folder or start a chat without a project (`Ctrl+Shift+N`). Aero connects the agent for the selected chat automatically. The first time you use a profile, `npx` downloads its package.
 
-| Профиль | Пакет запуска | Вход через CLI |
+| Profile | Package and launch arguments | CLI sign-in |
 | --- | --- | --- |
 | Codex | `@agentclientprotocol/codex-acp` | `codex login` |
 | GitHub Copilot | `@github/copilot --acp` | `copilot login` |
 | Claude Code | `@agentclientprotocol/claude-agent-acp` | `claude auth login` |
 
-Вход и доступ к моделям зависят от провайдера. Если Copilot запросит вход, нажмите **Log in with Copilot CLI**: Aero откроет окно `copilot login`. Завершите вход и нажмите **Проверить вход** в чате. Aero переподключит Copilot и отправит ожидающее сообщение. В другие CLI можно войти вручную в терминале, а затем нажать **Проверить вход**.
+Sign-in and model access depend on the provider. If Copilot asks you to sign in, select **Log in with Copilot CLI** to open `copilot login`. Finish signing in, then select **Check sign-in** in the chat. Aero reconnects Copilot and sends the waiting message. For other agents, sign in through their CLI in a terminal, then select **Check sign-in**.
 
-Свой профиль можно добавить в **Настройки → Агенты**. Укажите имя исполняемого файла из `PATH` или абсолютный путь. Каждый аргумент вводится в отдельное поле. Изменения профиля не затрагивают существующие чаты. Агент должен поддерживать ACP v1 поверх stdio. В `session/new` и `session/load` передаётся рабочая папка: папка проекта или домашняя папка пользователя для чатов без проекта. Это не меняет настройки разрешений агента.
+To add a custom profile, open **Settings → Agents**. Enter an executable name in `PATH` or an absolute path, and put each argument in a separate field. Profile edits do not affect existing chats. The agent must support ACP v1 over stdio. Aero passes the working directory to `session/new` and `session/load`: the project folder, or your home directory for chats without a project. This does not change the agent's permissions.
 
-## Подключение MCP
+## Connecting MCP servers
 
-В Windows кнопка **Настройки → MCP → Подключить Figma** устанавливает официальный плагин Figma для профиля **GitHub Copilot** и открывает окно Copilot. В этом окне выполните `/mcp auth figma` и разрешите доступ в браузере. Затем перезапустите Aero. Figma Desktop не нужна; добавлять тот же сервер вручную в `mcp.json` Aero не нужно.
+Open **Settings → MCP → Add server**. Choose a local program, remote HTTP, or legacy SSE, enter the required values, and select **Save server**. Arguments, environment variables, and request headers are under advanced settings. To edit or remove a server, select **Edit** beside it.
 
-Откройте **Настройки → MCP → Добавить сервер**. Выберите локальную программу, удалённый HTTP или устаревший SSE, заполните обязательные поля и нажмите **Сохранить сервер**. Аргументы, переменные окружения и заголовки запроса находятся в дополнительных настройках. Для редактирования или удаления выберите **Изменить** рядом с сервером.
+On Windows, enable **Sign in with browser (OAuth)** for an HTTPS MCP server that requires OAuth. Save the server, then select **Sign in with browser** in the list. Aero discovers the provider using MCP metadata and uses OAuth with PKCE S256. If the provider does not support automatic registration, enter the client ID of a public application that allows redirects to `http://127.0.0.1:<port>/oauth/callback` on any local port. You can also specify scopes if the provider requires them. Do not add an `Authorization` header manually.
 
-На Windows для защищённого HTTP-сервера с HTTPS включите **Вход через браузер (OAuth)**. Сохраните сервер, затем нажмите **Войти через браузер** в списке. Aero находит поставщика по метаданным MCP и использует OAuth с PKCE S256. Если поставщик не поддерживает автоматическую регистрацию, укажите в **Параметрах OAuth** Client ID публичного приложения, допускающего перенаправление на `http://127.0.0.1:<порт>/oauth/callback` с произвольным локальным портом. При необходимости там же можно указать разрешения (`scopes`). Заголовок `Authorization` вручную не добавляйте.
+For OAuth HTTPS requests, Aero uses root certificates from the Windows certificate store. Windows DPAPI protects OAuth tokens, which Aero stores separately from `mcp.json`. When connecting to a chat, Aero refreshes an expiring access token if the provider supplied a refresh token. It sends only the current bearer token to the agent. If you need to sign in or Aero cannot refresh the token, the chat opens without that MCP server and explains why. **Sign out** removes local tokens but does not revoke access at the provider or update already connected chats. Launch settings and manually added headers are still stored in plain text. Do not put secrets in them.
 
-Для HTTPS-запросов OAuth Aero использует корневые сертификаты из хранилища Windows. Токены OAuth защищены Windows DPAPI и хранятся отдельно от `mcp.json`. При новом подключении к чату Aero обновляет истекающий токен, если поставщик выдал refresh-токен, и передаёт агенту только текущий Bearer-токен. Если вход нужен или токен не удалось обновить, чат откроется без этого MCP-сервера и покажет причину. **Выйти** удаляет локальные токены, но не отзывает доступ у поставщика и не обновляет уже подключённые чаты. Параметры запуска и вручную добавленные заголовки по-прежнему хранятся открытым текстом — не помещайте в них секреты.
-
-Aero сохраняет список в `mcp.json` рядом с `workspace.json` (по умолчанию `%LOCALAPPDATA%\Aero\data\mcp.json`; при заданном `AERO_DATA_DIR` — в этом каталоге). Путь виден в разделе **Файл конфигурации**. После ручного редактирования нажмите **Обновить список** над списком серверов. Если Aero не может прочитать файл, он покажет ошибку и не перезапишет его. Пример конфигурации:
+Aero stores `mcp.json` beside `workspace.json`, under `%LOCALAPPDATA%\Aero\data` unless you set `AERO_DATA_DIR`. The path appears under **Configuration file**. After editing the file by hand, select **Reload list** above the server list. If Aero cannot read the file, it reports the error and does not overwrite it. Example:
 
 ```json
 {
@@ -45,58 +43,54 @@ Aero сохраняет список в `mcp.json` рядом с `workspace.json
 }
 ```
 
-Замените примеры данными ваших серверов. Aero перечитывает файл при подключении к чату и передаёт серверы агенту при создании и восстановлении ACP-сессий. Уже подключённые чаты изменений не увидят: перезапустите Aero, чтобы применить файл ко всем чатам. Если файла нет, поведение не меняется. Файлы MCP из открытых проектов Aero не загружает.
+Replace the examples with your own servers. Aero rereads the file when it connects to a chat and sends the configured servers to the agent when creating or restoring an ACP session. Changes do not affect already connected chats; restart Aero to apply them to all chats. The file is optional, and Aero does not read MCP configuration files from open projects.
 
-Для локального stdio-сервера нужен абсолютный путь к исполняемому файлу. HTTP и устаревший SSE (`"type": "sse"`) работают только с агентами, которые явно объявляют поддержку соответствующего транспорта ACP. Если выбранный агент не поддерживает один из настроенных транспортов или файл некорректен, Aero покажет ошибку подключения вместо запуска с неполным списком.
+Local stdio servers require an absolute path to the executable. HTTP and legacy SSE (`"type": "sse"`) work only with agents that explicitly advertise support for the corresponding ACP transport. If the chosen agent does not support a configured transport, or if the file is invalid, Aero reports a connection error rather than proceeding with a partial list.
 
-Локальные серверы могут принимать `env`, удалённые — `headers`: оба поля задаются массивом объектов `{"name": "...", "value": "..."}`. Настройки действуют для всех проектов и передаются выбранному агенту. Добавляйте только доверенные серверы и агенты. Значения из файла хранятся открытым текстом — не добавляйте туда секреты и не публикуйте файл с чувствительными данными.
+Local servers can take `env` values and remote servers can take `headers`. Both fields use arrays of `{"name": "...", "value": "..."}` objects. The settings apply across projects and go to the selected agent. Connect only servers and agents you trust. Values in the file are stored in plain text, so do not add secrets or share a file that contains sensitive information.
 
-### Figma через GitHub Copilot
+### Figma through GitHub Copilot
 
-В Windows кнопка **Настройки → MCP → Подключить Figma** устанавливает плагин `figma@awesome-copilot` и открывает окно Copilot. Выполните в нём `/mcp auth figma`, чтобы войти.
+On Windows, **Settings → MCP → Connect Figma** installs the `figma@awesome-copilot` plugin for the **GitHub Copilot** profile and opens a Copilot window. Run `/mcp auth figma` in that window, approve access in your browser, then restart Aero. You do not need Figma Desktop or a duplicate server entry in `mcp.json`.
 
-## История и управление
+## Chat history and controls
 
-- Относительные ссылки на файлы в ответах агента открываются из папки проекта (в чате без проекта — из домашней папки). Aero открывает локальный файл в приложении по умолчанию, а веб-ссылку — в браузере.
+### Workspace and agent activity
 
-При перезапуске Aero восстанавливает положение и размер главного окна.
+- Relative file links in agent replies resolve from the project folder, or your home directory in a chat without a project. Aero opens local files in the default application and web links in your browser.
+- Aero restores the main window's position and size on restart. In **Settings → Appearance**, you can change the language, accent color, and zoom. Changes apply immediately and persist across restarts.
+- Aero does not display agent reasoning blocks in the chat.
+- When an agent delegates work and its adapter supports ACP child sessions (for example, recent versions of Codex ACP and Claude Agent ACP), Aero opens the **Subagents** panel on the right. Select a row to see the subagent's messages, status, and permission requests. You can stop a subagent if the adapter supports it. Toggle the panel with the header button. After a restart, subagent history returns if the adapter supplies it when restoring the session.
+- In the chat list, a spinner means the agent is working. A yellow exclamation mark means the agent needs sign-in or permission. A dot marks an unread reply and appears only if neither of the other indicators is present. Opening the chat in the active Aero window marks it as read.
+- On Windows, **Background process running** appears above the composer if a new process from the agent's process group, such as `npm run dev`, keeps running after the reply. The notice disappears when the processes exit or the agent disconnects. You can still send messages while it is visible.
+- When the last agent or subagent finishes successfully and no requests are queued, Windows shows an **All agents have finished** notification from Aero and plays a distinct sound, even if the Aero window is active.
+- The flame button beside Send stays in its selected state when you switch chats or restart Aero. It takes effect immediately in the current chat and on the next request in other chats. When offered, Aero automatically selects a one-time permission. It cancels the request if only permanent permission is available. The agent still controls its sandbox and sign-in settings.
 
-В разделе **Настройки → Внешний вид** можно сменить язык, акцентный цвет и масштаб. Изменения видны сразу и сохраняются между запусками.
+### Sending messages and attachments
 
-Блоки рассуждений агента не отображаются в чате.
+- `Ctrl+O` opens a folder, `Ctrl+N` starts a chat, and `Ctrl+F` searches titles and messages. Select a dot beside the conversation to jump to a sent message, or select the arrow below the last dot to go to the end. Hover over a dot to see a text preview or attachment name. In long chats the dot list scrolls separately.
+- `Enter` sends a message; `Shift+Enter` inserts a new line. Messages submitted while the agent is replying appear above the composer and are sent in order. You can edit, cancel, or send an individual queued message immediately. Editing it leaves the draft alone. If the message reaches the front of the queue, Aero waits for you to save or cancel the edit. **Send now** interrupts the current reply and sends the selected message first; if the connection is still starting, that message goes next. Stop interrupts only the current request. After a connection failure, you can resume the queue manually. The queue is not saved when Aero closes.
+- Aero connects in the background when you first open a chat after startup or switch agents. You can send the first message immediately; Aero delivers it once the session is ready. Select the model name beside the composer to open the model list with the search field focused. Use arrow keys to move, `Enter` to select, and `Esc` to close. The gear icon opens other session settings without requiring you to expand sections. If the connection fails, use **Connect** to retry. Type `/` to see the agent's commands.
+- Aero saves a separate draft with attachments for each chat. After a send failure, you can restore the last message to the composer.
+- Use **+** or drag files or folders into the composer. Inline attachments are inserted at the cursor and can be removed like text. Other files appear separately below the text. Paste images from the clipboard or add them through the file picker or drag and drop. Hover over an attachment in a draft or sent message to see an image preview, the start of a text file, or the contents of a folder. Image thumbnails are saved with sent messages.
+- Aero sends up to 16 KiB of text attachment content per message. Files outside that budget are sent as links. Right-click a draft attachment to send only a link or select a line range from a supported text file. Selected lines take priority over automatically included text. Sending images and binary files depends on the agent's capabilities. Folders are sent as local directory links, not archives; the agent needs access to the directory to read the files.
 
-Попросите агента делегировать часть задачи субагенту. Если адаптер поддерживает дочерние сессии ACP (например, актуальные версии Codex ACP и Claude Agent ACP), справа автоматически откроется панель **Субагенты**. Выберите строку, чтобы увидеть сообщения, статус и запросы разрешения этого субагента. Остановка доступна, когда её разрешает адаптер. Панель можно скрыть и снова открыть кнопкой в шапке; после перезапуска история субагентов появится, если адаптер вернёт её при восстановлении сессии.
+### Organizing chats
 
-В списке чатов спиннер показывает, что агент работает, а жёлтый восклицательный знак — что ему нужен вход или ваше разрешение. Точка отмечает непрочитанный ответ и появляется только тогда, когда нет другого индикатора. Чат отмечается прочитанным, когда его открывают в активном окне Aero.
+- The first chat in a new project uses the most recently used agent. A new chat in the same project keeps the previous chat's model if the agent still supports it. This also applies when starting a new chat with a summary.
+- Aero removes a new empty chat when you switch away from it. Creating a new chat also removes previous empty chats in that project. Chats with drafts, attachments, or conversation history are kept.
+- To archive a chat, hover over it and select the archive icon, choose **Archive chat** from the context menu, or press `Shift+Backspace` while the row is focused. Archiving hides the chat but keeps its conversation, session, and draft. You cannot archive a chat while its agent is working.
+- Use the clock icon at the bottom of the sidebar or press `Ctrl+G` to open all chat history. Select an archived chat to restore it to the list and open it. To search archived chats, use the history view.
+- An expanded project with no active chats shows **No active chats**. The **No project** group is hidden from the normal list when it has no active chats. Archived chats are still available in history.
+- Aero shows a temporary title from the first message, then asks a lightweight model from the same agent for a short title. It sends the start of the first message, or the first attachment's name if there is no text, in a separate session. It does not send attachment contents. If a lightweight model is unavailable or title generation fails, the temporary title stays. Use the chat's context menu to rename or delete it.
+- When you reopen a folder, Aero restores its last selected chat. Use the folder's context menu to close the project without deleting its chats.
 
-В Windows над полем ввода появляется отдельная строка «Фоновый процесс запущен», если после ответа агента остался работать новый процесс из его группы, например `npm run dev`. Строка исчезает после завершения процессов или отключения агента и не мешает отправлять сообщения.
+### Context and quota
 
-В Windows уведомления приходят от имени **Aero**. Когда последний агент или субагент успешно завершает работу и в очередях больше нет запросов, Aero показывает уведомление «Все агенты завершили работу» и воспроизводит отдельный сигнал, даже если его окно активно.
-
-Состояние кнопки с иконкой огонька рядом с отправкой сохраняется при смене чата и перезапуске Aero. Включение действует сразу в текущем чате, а в других чатах — при новом запросе к агенту. Aero автоматически выбирает разовое разрешение, когда агент его предлагает. Запрос, в котором доступно только постоянное разрешение, отменяется. Настройки песочницы и вход агента управляются самим агентом.
-
-- `Ctrl+O` открывает папку, `Ctrl+N` создаёт чат, `Ctrl+F` ищет по названиям и сообщениям.
-- Нажмите точку слева от переписки, чтобы перейти к отправленному сообщению, или стрелку под последней точкой, чтобы перейти в конец чата. При наведении на точку виден фрагмент текста или имя вложения; в длинных чатах список точек прокручивается отдельно.
-- `Enter` отправляет сообщение, `Shift+Enter` вставляет новую строку. Пока агент отвечает, новые сообщения с вложениями появляются над полем ввода и отправляются по одному в порядке добавления. У каждого сообщения есть кнопки редактирования, отмены и отправки сейчас. Редактирование не меняет черновик; если подошла очередь редактируемого сообщения, отправка ждёт сохранения или отмены правок. «Отправить сейчас» прерывает текущий ответ и отправляет выбранное сообщение первым; если запрос ещё ждёт подключения, выбранное сообщение будет следующим. Кнопка остановки прерывает только текущий запрос. После сбоя соединения очередь можно продолжить вручную; при закрытии Aero она не сохраняется.
-- Aero подключает агента в фоне при первом открытии чата после запуска приложения и при смене агента. Первое сообщение можно отправить сразу: Aero передаст его агенту, когда сессия будет готова. После подключения нажмите на название модели рядом с полем сообщения: откроется список, и поиск сразу будет в фокусе. Стрелки перемещают выделение, `Enter` выбирает модель, `Esc` закрывает список. Остальные параметры сессии открываются по значку шестерёнки: значения доступны без раскрытия секций. Если подключение не удалось, кнопка «Подключить» позволяет повторить попытку. Введите `/`, чтобы увидеть команды агента.
-- Первый чат нового проекта открывается с последним использованным агентом. Новый чат в том же проекте сохраняет модель предыдущего чата, если агент по-прежнему её поддерживает. Это также работает при создании чата с кратким контекстом.
-- Если вы переключитесь с нового пустого чата на другой, пустой чат удалится. При создании нового чата прежние пустые чаты в этом проекте тоже удаляются. Чаты с черновиками, вложениями или перепиской остаются.
-- Черновик с вложениями сохраняется отдельно для каждого чата. После ошибки отправки последнее сообщение можно вернуть в поле ввода.
-- Изображения из буфера обмена, диалога выбора файлов и перетаскивания вставляются в позицию курсора. Их можно выделять и удалять как символы текста. Другие файлы показываются отдельно под текстом.
-- Вложения видны внутри поля сообщения и в истории чата. Миниатюры изображений сохраняются вместе с отправленным сообщением.
-- Кнопка **+** позволяет выбрать несколько файлов. Их также можно перетащить в поле сообщения и отправить с текстом или отдельно.
-- Чтобы добавить файлы или папки, выберите нужный пункт в меню **+** или перетащите их в поле ввода. Вложения вставляются в позицию курсора и удаляются как символы текста. Наведите указатель на вложение в черновике или переписке, чтобы увидеть миниатюру изображения, начало текста или список элементов папки.
-- Aero отправляет до 16 КиБ содержимого текстовых вложений на сообщение; файлы, которые не помещаются, передаются ссылками. Нажмите правой кнопкой на вложение в черновике, чтобы отправить только ссылку или указать диапазон строк в доступном текстовом файле. Выбранные строки имеют приоритет перед автоматическими вложениями. Изображения и двоичные файлы отправляются с учётом возможностей агента. Папка передаётся ссылкой на локальный каталог, без архива. Для чтения вложенных файлов агенту нужен доступ к этому каталогу.
-- Наведите курсор на чат и нажмите значок архива, выберите «Архивировать чат» в контекстном меню или нажмите `Shift+Backspace`, когда строка чата в фокусе. Чат исчезнет из списка, но переписка, сессия и черновик сохранятся. Чат нельзя архивировать, пока агент работает.
-- Значок часов внизу боковой панели и `Ctrl+G` открывают историю всех чатов. Чтобы вернуть архивный чат в список и открыть его, нажмите на него в истории. Поиск по архивным чатам доступен в режиме истории.
-- Если в развёрнутом проекте нет активных чатов, боковая панель показывает «Нет активных чатов». Раздел «Без проекта» без активных чатов скрывается из обычного списка. Архивные чаты остаются в истории.
-- Aero сразу показывает временное название из первого сообщения, а затем заменяет его коротким названием от лёгкой модели того же агента. Для этого в отдельную сессию отправляется начало первого сообщения (или имя первого вложения, если текста нет), без содержимого вложений. Если лёгкая модель недоступна или генерация не удалась, временное название остаётся. Название можно изменить вручную через контекстное меню; там же доступно удаление.
-- При повторном открытии папки Aero возвращает последний выбранный чат. Контекстное меню папки позволяет убрать проект и его чаты из Aero.
-- Если `session/load` восстанавливает сессию, Aero не пересылает историю. Иначе к первому сообщению новой сессии добавляется до 16 КиБ контекста: последние целые ходы и, если история не поместилась, локальная сводка. История в интерфейсе не сокращается.
-- В меню **Контекст → Новый чат с кратким контекстом** можно начать чистую сессию в том же проекте и перенести только локальную сводку из запросов, последнего ответа, незавершённых пунктов плана и известных файлов. Сводка видна в новом чате и не требует отдельного запроса к модели.
-- **Контекст → Сжать контекст** начинает новую сессию агента в том же чате. Вместо всей истории Aero передаст локальную сводку и, если помещается, последний ход целиком. Переписка, черновик и настройки сохраняются; отдельного запроса к модели нет. Перед отправкой следующего сообщения Aero сжимает контекст автоматически при заполнении окна на 80% или, если агент не сообщает размер окна, при накоплении примерно 64 КиБ текста после предыдущего сжатия.
-- Нажмите правой кнопкой на чат в боковой панели или в истории и выберите **Копировать контекст**, чтобы скопировать переписку целиком, включая имена вложений и сводку из предыдущего чата, если она есть. Содержимое вложений и служебные события не копируются.
-- Рядом с кнопкой **Контекст** отображается остаток квоты аккаунта выбранного провайдера. Нажмите на индикатор, чтобы посмотреть доступные лимиты, обновить данные или открыть страницу провайдера. Для Codex и GitHub Copilot Aero запрашивает квоту через CLI, для Claude Code — через отдельную сессию ACP с командой `/usage`, если адаптер её поддерживает. Для GitHub Copilot индикатор показывает остаток кредитов ИИ, премиум-запросов или лимита чата бесплатного плана. Безлимитные автодополнения и чат не заменяют квоту в индикаторе. Ссылка ведёт в [настройки GitHub Copilot](https://github.com/settings/copilot/features). `Квота: —` означает, что данных для индикатора нет; токены окна контекста вместо них не показываются.
-- Меню **Контекст** показывает заполнение окна (`usage_update`) отдельно от расхода токенов. Расход суммируется только по ходам, для которых агент прислал `usage.totalTokens` в ответе (необязательное расширение ACP). Aero отдельно сохраняет объём отправленного текста с момента появления счётчика, без изображений, ссылок и внутренних запросов агента.
-- В Windows файл истории хранится в `%LOCALAPPDATA%\Aero\data\workspace.json`. Переменная `AERO_DATA_DIR` задаёт другой каталог.
-
+- If `session/load` restores a session, Aero does not resend the history. Otherwise, Aero adds up to 16 KiB of context to the first message in the new session: the latest complete turns and, if the full history does not fit, a local summary. The full conversation remains visible.
+- **Context → New chat with a summary** starts a fresh session in the same project, carrying over only a local summary based on the prompts, the latest reply, unfinished plan items, and known files. The summary appears in the new chat without a separate model request.
+- **Context → Compact context** starts a new agent session within the same chat. Aero sends a local summary and the latest complete turn if it fits, rather than the full history. The conversation, draft, and settings remain intact, and no separate model request is needed. Before sending the next message, Aero compacts automatically at 80% context usage. If the agent does not report its context window size, Aero compacts after about 64 KiB of text since the previous compaction.
+- To copy the full transcript, including attachment names and any summary from a previous chat, right-click the chat in the sidebar or history and select **Copy context**. Attachment contents and internal events are not copied.
+- The quota indicator next to **Context** shows what remains on the selected provider account. Select it to see available limits, refresh them, or visit the provider's page. Aero checks Codex and GitHub Copilot through their CLIs. For Claude Code, it sends `/usage` in a separate ACP session if the adapter supports it. For Copilot, the indicator shows remaining AI credits, premium requests, or the free-plan chat allowance. Unlimited completions or chat do not replace the displayed quota. The link opens [GitHub Copilot settings](https://github.com/settings/copilot/features). `Quota: —` means quota data is unavailable; Aero does not substitute context-window tokens.
+- The **Context** menu shows context-window usage (`usage_update`) separately from token consumption. The token total includes only turns where the agent supplies `usage.totalTokens`, an optional ACP extension. Aero also tracks text sent since the counter became available, excluding images, links, and internal agent requests.
+- On Windows, chat history is stored in `%LOCALAPPDATA%\Aero\data\workspace.json`. Set `AERO_DATA_DIR` to use another directory.
