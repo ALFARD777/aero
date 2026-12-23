@@ -71,9 +71,13 @@ pub struct Launch {
 
 pub enum Event {
     Title(Result<String, String>),
+    #[cfg(windows)]
+    Installing(Option<&'static str>),
     Session(String),
     SentText(u64),
     TurnTokens(u64),
+    TurnCost(String),
+    SessionCost(String),
     ContextUsage {
         used: u64,
         size: u64,
@@ -100,6 +104,7 @@ pub enum Event {
     #[cfg(windows)]
     BackgroundProcess(bool),
     Done(String),
+    WorkspaceTrustRequired(PathBuf),
     Disconnected(Option<String>),
 }
 
@@ -149,9 +154,17 @@ struct TerminalAuth {
 impl AuthMethod {
     fn terminal(&self) -> Option<Result<TerminalAuth, serde_json::Error>> {
         self.meta
-            .as_ref()?
-            .get("terminal-auth")
+            .as_ref()
+            .and_then(|meta| meta.get("terminal-auth"))
             .map(|value| serde_json::from_value(value.clone()))
+            .or_else(|| {
+                (self.id == "cursor_login").then(|| {
+                    Ok(TerminalAuth {
+                        command: crate::model::CURSOR_PROGRAM.into(),
+                        args: vec!["login".into()],
+                    })
+                })
+            })
     }
 }
 
@@ -205,6 +218,10 @@ pub fn connect(
             Err(Failure::AuthReconnect) => {
                 emit(Event::AuthReconnect);
                 None
+            }
+            Err(Failure::WorkspaceTrustRequired(cwd)) => {
+                emit(Event::WorkspaceTrustRequired(cwd));
+                return;
             }
             Err(Failure::Closed(reason)) => {
                 let logs = logs.lock().unwrap();
@@ -359,6 +376,7 @@ fn title(agent: &Agent, subject: &str) -> Result<String, Failure> {
 enum Failure {
     Shutdown,
     AuthReconnect,
+    WorkspaceTrustRequired(PathBuf),
     Closed(String),
     Rpc(Value),
     Other(String),
@@ -368,12 +386,31 @@ impl Failure {
     fn message(&self) -> String {
         match self {
             Self::Shutdown | Self::AuthReconnect => tr("Остановлено", "Stopped").into(),
+            Self::WorkspaceTrustRequired(cwd) => format!(
+                "{}\n{}",
+                tr("Cursor не доверяет папке:", "Cursor does not trust this folder:"),
+                cwd.display()
+            ),
             Self::Closed(message) | Self::Other(message) => message.clone(),
             Self::Rpc(value) => value["message"]
                 .as_str()
                 .unwrap_or(tr("Ошибка ACP", "ACP error"))
                 .into(),
         }
+    }
+
+    fn classify_session_error(self, agent: &Agent, cwd: &Path) -> Self {
+        if agent.id == "cursor"
+            && let Self::Rpc(error) = &self
+            && let Some(message) = error["message"].as_str()
+            && message
+                .strip_prefix("Invalid request: ")
+                .unwrap_or(message)
+                .starts_with("Workspace Trust Required:")
+        {
+            return Self::WorkspaceTrustRequired(cwd.to_owned());
+        }
+        self
     }
 }
 
@@ -428,7 +465,7 @@ fn fetch_account_quota(provider: Provider) -> Result<Vec<Limit>, Failure> {
         }
         _ => {}
     };
-    let [mut codex, mut copilot, claude] = crate::model::presets();
+    let [mut codex, mut copilot, claude, ..] = crate::model::presets();
     codex.args = ["--yes", "@openai/codex", "app-server"].map(str::to_owned).into();
     copilot.args = ["--yes", "@github/copilot", "--server", "--stdio"].map(str::to_owned).into();
     let (agent, wire) = match provider {
@@ -604,6 +641,18 @@ fn run(
     let mcp_path = launch.data_dir.join("mcp.json");
     let skills_path = launch.data_dir.join("skills");
     let mcp_servers = mcp::load(&mcp_path).map_err(Failure::Other)?;
+    #[cfg(windows)]
+    {
+        let installing = Cell::new(false);
+        let result = crate::process::ensure_cli(&launch.agent, |name| {
+            installing.set(true);
+            emit(Event::Installing(Some(name)));
+        });
+        if installing.get() {
+            emit(Event::Installing(None));
+        }
+        result.map_err(|error| Failure::Other(error.to_string()))?;
+    }
     let (_process, mut rpc) = open(
         &launch.agent,
         &launch.cwd,
@@ -627,6 +676,10 @@ fn run(
     mcp::check_transports(&mcp_servers, &init["agentCapabilities"]["mcpCapabilities"])
         .map_err(Failure::Other)?;
     let paths = json!({"cwd": launch.cwd, "mcpServers": mcp_servers});
+    let session_call = |rpc: &mut Rpc<'_>, method: &str, params| {
+        rpc.call(method, params, false)
+            .map_err(|error| error.classify_session_error(&launch.agent, &launch.cwd))
+    };
     let mut loaded = false;
     let session = loop {
         let setup = if let Some(saved) = &launch.saved
@@ -636,7 +689,7 @@ fn run(
             params["sessionId"] = json!(saved);
             rpc.session.clone_from(saved);
             rpc.replay = true;
-            let result = rpc.call("session/load", params, false);
+            let result = session_call(&mut rpc, "session/load", params);
             rpc.replay = false;
             match result {
                 Ok(value) => {
@@ -655,13 +708,13 @@ fn run(
                     if error["code"].as_i64() == Some(-32000) {
                         Err(Failure::Rpc(error))
                     } else {
-                        rpc.call("session/new", paths.clone(), false)
+                        session_call(&mut rpc, "session/new", paths.clone())
                     }
                 }
                 other => other,
             }
         } else {
-            rpc.call("session/new", paths.clone(), false)
+            session_call(&mut rpc, "session/new", paths.clone())
         };
         match setup {
             Ok(value) => break value,
@@ -1089,6 +1142,9 @@ impl Rpc<'_> {
                 if let Some(tokens) = result["usage"]["totalTokens"].as_u64() {
                     (self.emit)(Event::TurnTokens(tokens));
                 }
+                if let Some(cost) = reported_cost(&result["usage"]["cost"]) {
+                    (self.emit)(Event::TurnCost(cost));
+                }
                 (self.emit)(Event::Done(
                     result["stopReason"].as_str().unwrap_or_default().into(),
                 ));
@@ -1293,6 +1349,9 @@ impl Rpc<'_> {
             }
             Some("config_option_update") => self.config(update),
             Some("usage_update") => {
+                if let Some(cost) = reported_cost(&update["cost"]) {
+                    (self.emit)(Event::SessionCost(cost));
+                }
                 if let (Some(used), Some(size)) = (update["used"].as_u64(), update["size"].as_u64())
                     && size > 0
                 {
@@ -1442,6 +1501,12 @@ pub fn tool_content(value: &Value) -> Vec<ToolContent> {
             _ => None,
         })
         .collect()
+}
+
+fn reported_cost(cost: &Value) -> Option<String> {
+    let amount = cost.get("amount")?.as_number()?;
+    let currency = cost.get("currency")?.as_str()?.trim();
+    (!currency.is_empty()).then(|| format!("{amount} {currency}"))
 }
 
 #[cfg(test)]
@@ -1775,6 +1840,74 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         assert_eq!(short_title(&input), format!("{}…", "雪".repeat(35)));
         assert_eq!(short_title(&"雪".repeat(36)), "雪".repeat(36));
         assert_eq!(short_title("A short title"), "A short title");
+    }
+
+    #[test]
+    fn cursor_trust_error_stops_both_new_and_saved_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent.cjs");
+        std::fs::write(
+            &script,
+            r#"
+const expected = process.argv[2];
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+    const {id, method, params} = JSON.parse(line);
+    const send = body => console.log(JSON.stringify({jsonrpc:'2.0', id, ...body}));
+    if (method === 'initialize') {
+        send({result:{protocolVersion:1, agentCapabilities:{loadSession:true}}});
+    } else if (method === expected) {
+        send({error:{
+            code:-32600,
+            message:`Invalid request: Workspace Trust Required: ${params.cwd} is not trusted. Run 'agent' in this folder interactively to decide, or use --trust.`,
+            data:{workspacePath:params.cwd}
+        }});
+    } else {
+        send({result:{sessionId:'unexpected-fallback'}});
+    }
+});
+"#,
+        )
+        .unwrap();
+        for (saved, method) in [(None, "session/new"), (Some("saved".into()), "session/load")] {
+            let (sink, events) = mpsc::channel();
+            let _connection = connect(
+                Launch {
+                    id: Uuid::new_v4(),
+                    generation: Uuid::new_v4(),
+                    cwd: dir.path().to_owned(),
+                    data_dir: dir.path().to_owned(),
+                    agent: Agent {
+                        program: "node".into(),
+                        args: vec![script.to_str().unwrap().into(), method.into()],
+                        ..crate::model::presets()[3].clone()
+                    },
+                    saved,
+                    config: Default::default(),
+                    context: String::new(),
+                    turbo: false,
+                },
+                sink,
+                eframe::egui::Context::default(),
+            );
+            let (_, _, event) = events.recv_timeout(Duration::from_secs(10)).unwrap();
+            let Event::WorkspaceTrustRequired(cwd) = event else {
+                panic!("expected trust rejection for {method}");
+            };
+            assert_eq!(cwd, dir.path());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cursor_login_uses_the_native_cli_when_terminal_metadata_is_absent() {
+        let method: AuthMethod = serde_json::from_value(json!({
+            "id": "cursor_login",
+            "name": "Cursor Login"
+        }))
+        .unwrap();
+        let terminal = method.terminal().unwrap().unwrap();
+        assert_eq!(terminal.command, "cursor-agent");
+        assert_eq!(terminal.args, ["login"]);
     }
 
     #[cfg(windows)]

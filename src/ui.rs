@@ -1,9 +1,12 @@
 mod chrome;
 mod conversation;
+mod desktop;
+mod files;
 mod git_view;
 mod markdown;
 mod settings;
 mod subagents;
+mod terminal;
 
 use crate::{
     acp::SessionEvent,
@@ -24,16 +27,19 @@ use std::{
 };
 use uuid::Uuid;
 
-use chrome::{set_accent, theme};
-
 #[derive(Default)]
 struct Runtime {
+    started: Option<Instant>,
+    last_tokens: Option<u64>,
+    turn_cost: Option<String>,
+    session_cost: Option<String>,
     generation: Option<Uuid>,
     title_request: Option<Uuid>,
     title_error: Option<String>,
     connection: Option<Connection>,
     connection_attempted: bool,
     connecting: bool,
+    installing: Option<&'static str>,
     running: bool,
     background_process: bool,
     cancelling: bool,
@@ -42,6 +48,7 @@ struct Runtime {
     options: Vec<Config>,
     commands: Vec<SlashCommand>,
     auth: Option<(Vec<AuthMethod>, String)>,
+    workspace_trust: Option<PathBuf>,
     error: Option<String>,
     pending_prompt: Option<Prompt>,
     queued_prompts: VecDeque<(Uuid, Prompt)>,
@@ -134,11 +141,16 @@ impl Runtime {
     }
 
     fn has_feedback(&self) -> bool {
-        self.prompt_in_flight() || self.needs_input() || self.error.is_some()
+        self.installing.is_some()
+            || self.prompt_in_flight()
+            || self.needs_input()
+            || self.error.is_some()
     }
 }
 
 enum Command {
+    Pin(Uuid),
+    EditBranch(Uuid, usize),
     Open,
     OpenProject(PathBuf),
     CloseProject(Uuid),
@@ -164,6 +176,9 @@ enum Dialog {
 }
 
 pub struct Aero {
+    desktop: desktop::Desktop,
+    files: files::Files,
+    terminal: terminal::Terminal,
     state: State,
     store: Option<Store>,
     save_at: Option<Instant>,
@@ -173,6 +188,7 @@ pub struct Aero {
     drafts: HashMap<Uuid, Draft>,
     focus_input: bool,
     search_open: bool,
+    start_message: String,
     search_focus: bool,
     search: String,
     sidebar: bool,
@@ -315,11 +331,13 @@ impl Aero {
     ) -> Self {
         let (send, receive) = mpsc::channel();
         set_language(state.settings.language);
-        set_accent(state.settings.accent);
         chrome::fonts(ctx);
-        theme(ctx);
+        chrome::apply_appearance(ctx, &state.settings);
         ctx.set_zoom_factor(state.settings.zoom);
         Self {
+            desktop: Default::default(),
+            files: Default::default(),
+            terminal: Default::default(),
             state,
             store,
             storage_error,
@@ -329,6 +347,7 @@ impl Aero {
             save_at: None,
             focus_input: false,
             search_open: false,
+            start_message: String::new(),
             search_focus: false,
             search: String::new(),
             sidebar: true,
@@ -357,6 +376,7 @@ impl Aero {
     }
 
     fn changed(&mut self) {
+        self.desktop.invalidate_search();
         self.save_at
             .get_or_insert_with(|| Instant::now() + Duration::from_millis(450));
     }
@@ -375,6 +395,10 @@ impl Aero {
 
     fn notify(&mut self, ctx: &Context, id: Uuid, message: &str, kind: Kind) {
         let focused = ctx.input(|input| input.viewport().focused).unwrap_or(true);
+        if focused && let Some(chat) = self.chat_mut(id) {
+            let notice = format!("{} · {message}", chat.display_title());
+            self.desktop.toast(notice);
+        }
         if focused && kind == Kind::Standard {
             return;
         }
@@ -433,13 +457,18 @@ impl Aero {
             let turn_done = matches!(&event, Event::Done(_));
             let mut agent_finished = false;
             let mut turn_notice = false;
-            let next_agent = if matches!(&event, Event::Done(_) | Event::Disconnected(_)) {
+            let next_agent = if matches!(
+                &event,
+                Event::Done(_) | Event::Disconnected(_) | Event::WorkspaceTrustRequired(_)
+            ) {
                 runtime.next_agent.take()
             } else {
                 None
             };
             match event {
                 Event::Title(_) => unreachable!(),
+                #[cfg(windows)]
+                Event::Installing(tool) => runtime.installing = tool,
                 Event::Session(session) => {
                     runtime.connecting = false;
                     runtime.auth = None;
@@ -460,6 +489,7 @@ impl Aero {
                     }
                 }
                 Event::TurnTokens(tokens) => {
+                    runtime.last_tokens = Some(tokens);
                     if let Some(chat) = self.chat_mut(id) {
                         let usage = chat.reported_usage.get_or_insert_with(Default::default);
                         usage.turns = usage.turns.saturating_add(1);
@@ -468,6 +498,8 @@ impl Aero {
                     }
                 }
                 Event::ContextUsage { used, size } => runtime.context_usage = Some((used, size)),
+                Event::TurnCost(cost) => runtime.turn_cost = Some(cost),
+                Event::SessionCost(cost) => runtime.session_cost = Some(cost),
                 Event::Subagent { parent, update } => {
                     agent_finished = runtime.subagents.announce(parent.as_deref(), &update);
                 }
@@ -575,6 +607,7 @@ impl Aero {
                     let previous_model = runtime.options.iter().find_map(Config::model_value);
                     if previous_model.is_some() && previous_model != model.as_deref() {
                         runtime.context_usage = None;
+                        runtime.session_cost = None;
                     }
                     let saved_options = options
                         .iter()
@@ -623,6 +656,7 @@ impl Aero {
                     runtime.options.clear();
                     runtime.commands.clear();
                     runtime.context_usage = None;
+                    runtime.session_cost = None;
                     let cwd = self.state.chat_groups().find_map(|project| {
                         project.chats.iter().any(|chat| chat.id == id).then(|| project.path.clone())
                     });
@@ -670,12 +704,17 @@ impl Aero {
                         self.changed();
                     }
                 }
-                Event::Disconnected(error) => {
+                Event::Disconnected(_) | Event::WorkspaceTrustRequired(_) => {
+                    let (error, workspace_trust) = match event {
+                        Event::Disconnected(error) => (error, None),
+                        Event::WorkspaceTrustRequired(cwd) => (None, Some(cwd)),
+                        _ => unreachable!(),
+                    };
                     if let Some(edit) = &mut runtime.queue_edit {
                         edit.resume = false;
                     }
                     if let Some(prompt) = runtime.pending_prompt.take()
-                        && (error.is_some() || !runtime.running)
+                        && (error.is_some() || workspace_trust.is_some() || !runtime.running)
                     {
                         runtime.failed_prompt = Some(prompt);
                     }
@@ -691,7 +730,9 @@ impl Aero {
                     runtime.options.clear();
                     runtime.commands.clear();
                     runtime.context_usage = None;
+                    runtime.session_cost = None;
                     runtime.subagents.disconnect();
+                    runtime.workspace_trust = workspace_trust;
                     runtime.error = error;
                 }
             }
@@ -769,7 +810,9 @@ impl Aero {
         project.collapsed = false;
         let id = project.id;
         self.history_open = false;
-        if let Some(chat) = project.preferred_active_chat() {
+        if (self.state.selected.is_some() || self.start_message.is_empty())
+            && let Some(chat) = project.preferred_active_chat()
+        {
             self.apply(Command::Select(id, chat));
         } else {
             self.apply(Command::New(id));
@@ -780,6 +823,15 @@ impl Aero {
         self.state
             .active_project
             .map_or(Command::NewStandalone, Command::New)
+    }
+
+    fn chat_template(&self, project: Option<&Project>) -> model::Chat {
+        let source = project.and_then(|project| {
+            project.preferred_active_chat()
+                .and_then(|id| project.chats.iter().find(|chat| chat.id == id))
+                .or_else(|| project.chats.first())
+        });
+        source.map_or_else(|| self.state.new_project_chat(), model::Chat::new_with_same_config)
     }
 
     fn open_standalone_chat(&mut self) {
@@ -810,6 +862,7 @@ impl Aero {
         runtime: Option<&Runtime>,
     ) -> bool {
         !chat.archived
+            && !chat.pinned
             && chat.has_default_title()
             && chat.handoff.is_empty()
             && chat.draft.is_empty()
@@ -824,6 +877,25 @@ impl Aero {
 
     fn apply(&mut self, command: Command) {
         match command {
+            Command::Pin(id) => {
+                if let Some(chat) = self.chat_mut(id) {
+                    chat.pinned = !chat.pinned;
+                    self.changed();
+                }
+            }
+            Command::EditBranch(id, index) => {
+                let group = self.state.chat_groups_mut()
+                    .find(|group| group.chats.iter().any(|chat| chat.id == id));
+                if let Some(group) = group
+                    && let Some(branch) = group.chats.iter().find(|chat| chat.id == id)
+                        .and_then(|chat| chat.edit_branch(index))
+                {
+                    let selection = (group.id, branch.id);
+                    group.chats.insert(0, branch);
+                    group.collapsed = false;
+                    self.apply(Command::Select(selection.0, selection.1));
+                }
+            }
             Command::Open => self.open_project(),
             Command::OpenProject(path) => self.open_project_path(path),
             Command::CloseProject(id) => {
@@ -836,14 +908,11 @@ impl Aero {
             Command::New(project_id) => {
                 let group = self.state.chat_groups().find(|p| p.id == project_id);
                 if let Some(project) = group {
-                    let source = project
-                        .preferred_active_chat()
-                        .and_then(|id| project.chats.iter().find(|chat| chat.id == id))
-                        .or_else(|| project.chats.first());
-                    let chat = source.map_or_else(
-                        || self.state.new_project_chat(),
-                        model::Chat::new_with_same_config,
-                    );
+                    let mut chat = self.chat_template(Some(project));
+                    if self.state.selected.is_none() && !self.start_message.is_empty() {
+                        chat.draft.text = std::mem::take(&mut self.start_message);
+                        self.drafts.insert(chat.id, Draft::restore(&chat.draft));
+                    }
                     let project = self
                         .state
                         .chat_groups_mut()
@@ -1034,9 +1103,11 @@ impl Aero {
         runtime.connection_attempted = false;
         runtime.generation = None;
         runtime.context_usage = None;
+        runtime.session_cost = None;
         runtime.options.clear();
         runtime.commands.clear();
         runtime.background_process = false;
+        runtime.workspace_trust = None;
         runtime.error = None;
         self.changed();
     }
@@ -1081,6 +1152,7 @@ impl Aero {
         ));
         runtime.generation = Some(generation);
         runtime.connecting = true;
+        runtime.workspace_trust = None;
         runtime.error = None;
         true
     }
@@ -1196,8 +1268,12 @@ impl Aero {
         }
         runtime.error = None;
         runtime.pending_prompt = Some(prompt.clone());
+        runtime.started = Some(Instant::now());
+        runtime.last_tokens = None;
+        runtime.turn_cost = None;
         let mut title_job = None;
         if let Some(chat) = self.chat_mut(id) {
+            chat.updated = time::OffsetDateTime::now_utc().unix_timestamp();
             let files: Vec<_> = prompt.files.iter().map(model::MessageFile::from).collect();
             if chat.has_default_title() {
                 let line = if prompt.text.is_empty() {
@@ -1229,11 +1305,11 @@ impl Aero {
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
+        if self.desktop.palette || self.desktop.find {
+            return;
+        }
         if self.settings_view.open {
-            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.settings_view.close();
-                self.focus_input = self.state.selected.is_some();
-            }
+            self.settings_shortcuts(ctx);
             return;
         }
         if self.dialog.is_some() {
@@ -1242,8 +1318,30 @@ impl Aero {
             }
             return;
         }
+        if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma)) {
+            egui::Popup::close_all(ctx);
+            self.apply(Command::Settings);
+            return;
+        }
         if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::O)) {
             self.apply(Command::Open);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
+            self.desktop.open(false);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F))
+            && self.state.selected.is_some()
+        {
+            self.desktop.open(true);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Backtick)) {
+            self.terminal.open = !self.terminal.open;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::E)) {
+            self.files.open = !self.files.open;
+            self.git_view.open = false;
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::N)) {
             self.apply(Command::NewStandalone);
@@ -1254,6 +1352,9 @@ impl Aero {
             self.sidebar = true;
             self.search_open = true;
             self.search_focus = true;
+        }
+        if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::B)) {
+            self.sidebar = !self.sidebar;
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::G)) {
             self.toggle_git(ctx);
@@ -1377,11 +1478,15 @@ impl Aero {
 }
 
 impl eframe::App for Aero {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::from(chrome::side_color()).to_array()
+    }
+
     #[cfg(windows)]
     fn raw_input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
         // Windows can restyle the native title bar when its theme changes.
         if ctx.cumulative_pass_nr() == 0 || ctx.system_theme() != input.system_theme {
-            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
+            chrome::window_theme(ctx, self.state.settings.theme);
         }
     }
 
@@ -1395,6 +1500,7 @@ impl eframe::App for Aero {
             );
         }
         self.shortcuts(ctx);
+        self.title_bar(ctx);
         if self.settings_view.open {
             self.settings_page(ctx);
         } else {
@@ -1402,6 +1508,7 @@ impl eframe::App for Aero {
             self.dialogs(ctx);
             self.auto_connect_selected(ctx);
         }
+        self.overlays(ctx);
         chrome::update_hover_cursor(ctx);
 
         if let Some(at) = self.save_at {
@@ -1424,6 +1531,26 @@ impl eframe::App for Aero {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_a_folder_moves_the_start_message_into_a_new_draft() {
+        let ctx = Context::default();
+        let mut app = Aero::with_state(&ctx, State::default(), None, None);
+        let dir = tempfile::tempdir().unwrap();
+        app.open_project_path(dir.path().into());
+        let original = app.state.selected.unwrap();
+        app.chat_mut(original).unwrap().append(model::Role::User, "Previous question");
+        app.apply(Command::CloseProject(app.state.active_project.unwrap()));
+        app.start_message = "Keep these notes".into();
+        app.open_project_path(dir.path().into());
+        let new = app.state.selected.unwrap();
+        assert_ne!(new, original);
+        assert!(app.start_message.is_empty());
+        assert_eq!(app.drafts[&new].prompt.text, "Keep these notes");
+        assert_eq!(app.chat_mut(new).unwrap().draft.text, "Keep these notes");
+        assert!(app.chat_mut(new).unwrap().items.is_empty());
+        assert!(app.chat_mut(original).unwrap().draft.is_empty());
+    }
 
     #[test]
     fn standalone_chat_shortcuts_keep_home_and_project_chats_separate() {
@@ -1545,6 +1672,39 @@ mod tests {
             app.send.send((id, generation, event)).unwrap();
             assert_eq!(app.events(&ctx), None);
         }
+    }
+
+    #[test]
+    fn workspace_trust_preserves_the_unsent_prompt_for_recovery() {
+        let ctx = Context::default();
+        let mut app = Aero::with_state(&ctx, State::default(), None, None);
+        let id = Uuid::new_v4();
+        let generation = Uuid::new_v4();
+        let folder = tempfile::tempdir().unwrap();
+        app.runtime.insert(
+            id,
+            Runtime {
+                generation: Some(generation),
+                connection_attempted: true,
+                connecting: true,
+                pending_prompt: Some(Prompt {
+                    text: "Review this project".into(),
+                    ..Default::default()
+                }),
+                ..Runtime::default()
+            },
+        );
+        app.send
+            .send((id, generation, Event::WorkspaceTrustRequired(folder.path().into())))
+            .unwrap();
+        app.events(&ctx);
+        let runtime = &app.runtime[&id];
+        assert_eq!(runtime.workspace_trust.as_deref(), Some(folder.path()));
+        assert!(!runtime.connecting);
+        assert_eq!(
+            runtime.failed_prompt.as_ref().map(|prompt| prompt.text.as_str()),
+            Some("Review this project")
+        );
     }
 
     fn wait_for(app: &mut Aero, ctx: &Context, condition: impl Fn(&Aero) -> bool) {
@@ -2000,7 +2160,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         let ctx = Context::default();
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("missing");
-        let [agent, replacement, _] = model::presets();
+        let [agent, replacement, ..] = model::presets();
         let first = model::Chat::new(agent.clone());
         let mut second = model::Chat::new(agent);
         second.title = "Existing title".into();

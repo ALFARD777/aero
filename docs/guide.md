@@ -2,19 +2,34 @@
 
 [Back to the README](../README.md)
 
+## Settings
+
+Press `Ctrl+,` to open Settings. Use `Ctrl+1` for **Appearance**, `Ctrl+2` for **Agents**, `Ctrl+3` for **Skills**, and `Ctrl+4` for **MCP**. In a narrow window the sections move above the page. `Esc` dismisses an open menu or deletion prompt first, then returns to your chats.
+
+In **Appearance**, choose a theme by its preview. Select a color swatch or open the hex value to pick a custom color or paste `#RRGGBB`. Aero adjusts the displayed accent for contrast without changing the color you entered. The sample reply updates as you change the font, size, and paragraph spacing. Language, title bar, and zoom controls are below the preview. Changes apply immediately.
+
+Use `Ctrl++` and `Ctrl+-` in Settings to change zoom in 10% steps, or `Ctrl+0` to restore 100%. Agent profiles and MCP servers have explicit Save buttons; `Ctrl+Enter` also saves a completed form.
+
+In **Skills → Add skill**, choose a folder, a `SKILL.md` file, or a public GitHub link. Choose the whole folder to include templates and scripts. All agents share this library. Once you have six or more skills, use the search field to filter them by name or description.
+
 ## Agent profiles and sign-in
 
-The built-in profiles require Node.js with `npm` and `npx` in `PATH`. Open a project folder or start a chat without a project (`Ctrl+Shift+N`). Aero connects the agent for the selected chat automatically. The first time you use a profile, `npx` downloads its package.
+Open a project folder or start a chat without a project (`Ctrl+Shift+N`). On Windows, Aero installs missing tools when it first connects to the selected built-in agent. Codex, GitHub Copilot, and Claude Code reuse Node.js with npm from `PATH` when available; otherwise Aero installs a private copy under its data directory. `npx` downloads the agent packages on first use. If a download fails, check your connection and retry in the chat. Custom ACP profiles still require you to install their tools yourself.
 
-| Profile | Package and launch arguments | CLI sign-in |
+| Profile | Package or launch command | CLI sign-in |
 | --- | --- | --- |
 | Codex | `@agentclientprotocol/codex-acp` | `codex login` |
 | GitHub Copilot | `@github/copilot --acp` | `copilot login` |
 | Claude Code | `@agentclientprotocol/claude-agent-acp` | `claude auth login` |
+| Cursor | `cursor-agent acp` | `cursor-agent login` |
+
+For Cursor on Windows, Aero reuses the native CLI if it is already installed. Otherwise it runs Cursor's official Windows installer, which installs the CLI for the current user and adds it to the user's `PATH`. The Cursor editor alone does not provide the CLI. No Aero restart is needed. When Aero asks you to sign in, select **Cursor Login** or run `cursor-agent login` in a new terminal, then select **Check sign-in**. Aero does not show Cursor subscription quota or support Cursor-specific plan approval and multiple-choice prompts.
+
+If Cursor asks you to trust a workspace, select **Open Cursor trust prompt** in the chat. Aero opens Cursor CLI in the folder shown. Confirm only if you trust that folder, then return to Aero and select **Connect**.
 
 Sign-in and model access depend on the provider. If Copilot asks you to sign in, select **Log in with Copilot CLI** to open `copilot login`. Finish signing in, then select **Check sign-in** in the chat. Aero reconnects Copilot and sends the waiting message. For other agents, sign in through their CLI in a terminal, then select **Check sign-in**.
 
-To add a custom profile, open **Settings → Agents**. Enter an executable name in `PATH` or an absolute path, and put each argument in a separate field. Profile edits do not affect existing chats. The agent must support ACP v1 over stdio. Aero passes the working directory to `session/new` and `session/load`: the project folder, or your home directory for chats without a project. This does not change the agent's permissions.
+To add a custom profile, open **Settings → Agents → Add profile**. Enter an executable name in `PATH` or use the folder button to choose the executable. Put each argument in a separate field. Profile edits do not affect existing chats. The agent must support ACP v1 over stdio. Aero passes the working directory to `session/new` and `session/load`: the project folder, or your home directory for chats without a project. This does not change the agent's permissions.
 
 ## Connecting MCP servers
 
@@ -57,8 +72,15 @@ On Windows, **Settings → MCP → Connect Figma** installs the `figma@awesome-c
 
 ### Workspace and agent activity
 
+- Press `Ctrl+K` to search commands and chats. Use the arrow keys and `Enter` to select a result. `Ctrl+Shift+F` finds messages in the current chat.
+- Open project files with `Ctrl+Shift+E`. Preview Markdown, code, images or the text of an HTML file without running its scripts. Type `@` in the composer to find and attach a file.
+- Press `` Ctrl+` `` to open a shell in the project folder. Hiding the terminal keeps the session running. End it before starting a shell in another project.
+- Press `Ctrl+Shift+G` to review Git changes. Stage or unstage a file, or confirm **Discard** to undo unstaged edits. If the diff has changed, review it again before applying the action.
+- While an agent works, the chat shows its current activity and elapsed time. Token and cost details depend on the provider.
+
 - Relative file links in agent replies resolve from the project folder, or your home directory in a chat without a project. Aero opens local files in the default application and web links in your browser.
-- Aero restores the main window's position and size on restart. In **Settings → Appearance**, you can change the language, accent color, and zoom. Changes apply immediately and persist across restarts.
+- Type directly on the start screen, or choose a suggested prompt to edit it before sending. Open a folder before sending to carry the text into a new chat there. After your first message, the message box moves below the conversation.
+- Aero restores the main window's position, size, and [appearance settings](#settings) on restart.
 - Aero does not display agent reasoning blocks in the chat.
 - When an agent delegates work and its adapter supports ACP child sessions (for example, recent versions of Codex ACP and Claude Agent ACP), Aero opens the **Subagents** panel on the right. Select a row to see the subagent's messages, status, and permission requests. You can stop a subagent if the adapter supports it. Toggle the panel with the header button. After a restart, subagent history returns if the adapter supplies it when restoring the session.
 - In the chat list, a spinner means the agent is working. A yellow exclamation mark means the agent needs sign-in or permission. A dot marks an unread reply and appears only if neither of the other indicators is present. Opening the chat in the active Aero window marks it as read.
@@ -77,10 +99,13 @@ On Windows, **Settings → MCP → Connect Figma** installs the `figma@awesome-c
 
 ### Organizing chats
 
+- Pin frequent chats from their context menu. History groups chats by date. To try a different prompt without losing the original conversation, hover over a sent message and edit it in a new branch. Reattach any files before sending.
+
 - The first chat in a new project uses the most recently used agent. A new chat in the same project keeps the previous chat's model if the agent still supports it. This also applies when starting a new chat with a summary.
 - Aero removes a new empty chat when you switch away from it. Creating a new chat also removes previous empty chats in that project. Chats with drafts, attachments, or conversation history are kept.
 - To archive a chat, hover over it and select the archive icon, choose **Archive chat** from the context menu, or press `Shift+Backspace` while the row is focused. Archiving hides the chat but keeps its conversation, session, and draft. You cannot archive a chat while its agent is working.
-- Use the clock icon at the bottom of the sidebar or press `Ctrl+G` to open all chat history. Select an archived chat to restore it to the list and open it. To search archived chats, use the history view.
+- Press `Ctrl+B` to switch between the full sidebar and a narrow toolbar. Select **History** or press `Ctrl+G` to see all chats. Select an archived chat to restore and open it. To search archived chats, use the history view.
+- Select the chat title to rename or archive the chat or copy its context. Groups of three or more consecutive completed tool calls collapse into a single row. Expand it to inspect individual actions.
 - An expanded project with no active chats shows **No active chats**. The **No project** group is hidden from the normal list when it has no active chats. Archived chats are still available in history.
 - Aero shows a temporary title from the first message, then asks a lightweight model from the same agent for a short title. It sends the start of the first message, or the first attachment's name if there is no text, in a separate session. It does not send attachment contents. If a lightweight model is unavailable or title generation fails, the temporary title stays. Use the chat's context menu to rename or delete it.
 - When you reopen a folder, Aero restores its last selected chat. Use the folder's context menu to close the project without deleting its chats.

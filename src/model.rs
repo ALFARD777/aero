@@ -18,9 +18,10 @@ pub struct Agent {
 }
 
 pub const COPILOT_PACKAGE: &str = "@github/copilot";
+pub const CURSOR_PROGRAM: &str = "cursor-agent";
 
-pub fn presets() -> [Agent; 3] {
-    [
+pub fn presets() -> [Agent; 4] {
+    let [codex, copilot, claude] = [
         ("codex", "Codex", "@agentclientprotocol/codex-acp", None),
         (
             "copilot",
@@ -44,12 +45,39 @@ pub fn presets() -> [Agent; 3] {
             .chain(arg)
             .map(str::to_owned)
             .collect(),
-    })
+    });
+    [
+        codex,
+        copilot,
+        claude,
+        Agent {
+            id: "cursor".into(),
+            name: "Cursor".into(),
+            program: CURSOR_PROGRAM.into(),
+            args: vec!["acp".into()],
+        },
+    ]
+}
+
+pub const DEFAULT_ACCENT: [u8; 3] = [235, 151, 115];
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+    Black,
+    Graphite,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub theme: Theme,
+    pub serif: bool,
+    pub reply_size: f32,
+    pub paragraph_gap: f32,
+    pub custom_title: bool,
     pub language: Language,
     pub accent: [u8; 3],
     pub zoom: f32,
@@ -66,8 +94,13 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            theme: Theme::Dark,
+            serif: true,
+            reply_size: 17.5,
+            paragraph_gap: 12.0,
+            custom_title: cfg!(windows),
             language: Language::Ru,
-            accent: [152, 228, 202],
+            accent: DEFAULT_ACCENT,
             zoom: 1.0,
             turbo: None,
         }
@@ -239,6 +272,10 @@ impl SessionConfig {
 pub struct Chat {
     pub id: Uuid,
     #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub updated: i64,
+    #[serde(default)]
     pub archived: bool,
     #[serde(default)]
     pub unread: bool,
@@ -287,6 +324,8 @@ impl Chat {
     pub fn new(agent: Agent) -> Self {
         Self {
             id: Uuid::new_v4(),
+            pinned: false,
+            updated: time::OffsetDateTime::now_utc().unix_timestamp(),
             archived: false,
             unread: false,
             legacy_turbo: false,
@@ -304,6 +343,7 @@ impl Chat {
     }
 
     pub fn append(&mut self, role: Role, text: &str) {
+        self.updated = time::OffsetDateTime::now_utc().unix_timestamp();
         if let Some(Item::Text {
             role: last_role,
             text: last,
@@ -360,6 +400,24 @@ impl Chat {
         let mut chat = self.new_with_same_config();
         chat.handoff = self.handoff_summary(&self.items, &self.items);
         chat
+    }
+
+    pub fn edit_branch(&self, index: usize) -> Option<Self> {
+        let Item::Text { role: Role::User, text, files } = self.items.get(index)? else {
+            return None;
+        };
+        let mut chat = self.new_with_same_config();
+        chat.handoff = if index == 0 {
+            self.handoff.clone()
+        } else {
+            self.handoff_summary(&self.items[..index], &self.items[..index])
+        };
+        chat.title = format!("{} · {}", tr("Ветка", "Branch"), self.display_title());
+        chat.draft.text = text.clone();
+        if !files.is_empty() {
+            chat.append(Role::Notice, tr("Прикрепите нужные файлы заново.", "Reattach any files you need."));
+        }
+        Some(chat)
     }
 
     pub fn has_context(&self) -> bool {
@@ -948,6 +1006,26 @@ mod tests {
     }
 
     #[test]
+    fn edit_branch_excludes_later_turns_and_preserves_the_original() {
+        let mut chat = Chat::new(presets()[0].clone());
+        chat.session = Some("original".into());
+        chat.append(Role::User, "Earlier request");
+        chat.append(Role::Agent, "Earlier answer");
+        chat.append(Role::User, "Edit this");
+        chat.append(Role::Agent, "Later answer");
+
+        let branch = chat.edit_branch(2).unwrap();
+        assert_eq!(branch.draft.text, "Edit this");
+        assert!(branch.handoff.contains("Earlier answer"));
+        assert!(!branch.handoff.contains("Edit this"));
+        assert!(!branch.handoff.contains("Later answer"));
+        assert!(branch.session.is_none());
+        assert!(chat.edit_branch(1).is_none());
+        assert_eq!(chat.items.len(), 4);
+        assert_eq!(chat.session.as_deref(), Some("original"));
+    }
+
+    #[test]
     fn fork_carries_summary_but_not_session_messages_or_usage() {
         let mut chat = Chat::new(presets()[0].clone());
         chat.session = Some("old".into());
@@ -987,7 +1065,7 @@ mod tests {
 
     #[test]
     fn switching_agent_keeps_history_and_draft_but_resets_session() {
-        let [old, new, _] = presets();
+        let [old, new, ..] = presets();
         let mut chat = Chat::new(old);
         chat.session = Some("previous-provider-session".into());
         chat.config.model = Some("old-model".into());

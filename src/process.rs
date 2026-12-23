@@ -6,6 +6,11 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
+#[cfg(windows)]
+mod install;
+#[cfg(windows)]
+pub(crate) use install::ensure_cli;
+
 pub struct AgentProcess {
     pub child: Child,
     _launch_dir: Option<tempfile::TempDir>,
@@ -24,6 +29,10 @@ impl AgentProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        Self::spawn(command, launch_dir)
+    }
+
+    fn spawn(mut command: Command, launch_dir: Option<tempfile::TempDir>) -> io::Result<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -140,21 +149,13 @@ impl Drop for AgentProcess {
 pub(crate) fn command(program: &str) -> io::Result<Command> {
     #[cfg(windows)]
     if program.eq_ignore_ascii_case("npx") {
-        let node = resolve("node.exe")?;
-        let script = node
-            .with_file_name("node_modules")
-            .join("npm/bin/npx-cli.js");
-        if !script.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                tr(
-                    "npm не найден рядом с Node.js",
-                    "npm was not found alongside Node.js",
-                ),
-            ));
-        }
+        let (node, script) = install::npm_paths()?;
+        let parent = node.parent().unwrap();
+        let path = env::var_os("PATH").unwrap_or_default();
+        let path = env::join_paths(std::iter::once(parent.to_owned()).chain(env::split_paths(&path)))
+            .map_err(io::Error::other)?;
         let mut command = Command::new(node);
-        command.arg(script);
+        command.arg(script).env("PATH", path);
         return Ok(command);
     }
     Ok(Command::new(resolve(program)?))
@@ -162,12 +163,22 @@ pub(crate) fn command(program: &str) -> io::Result<Command> {
 
 #[cfg(windows)]
 pub(crate) fn open_login_console(program: &str, args: &[String]) -> io::Result<Child> {
+    open_console(program, args, &env::temp_dir())
+}
+
+#[cfg(windows)]
+pub(crate) fn open_cursor_trust_console(cwd: &Path) -> io::Result<Child> {
+    open_console(crate::model::CURSOR_PROGRAM, &[], cwd)
+}
+
+#[cfg(windows)]
+fn open_console(program: &str, args: &[String], cwd: &Path) -> io::Result<Child> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
 
     command(program)?
         .args(args)
-        .current_dir(env::temp_dir())
+        .current_dir(cwd)
         .creation_flags(CREATE_NEW_CONSOLE)
         .spawn()
 }
@@ -200,6 +211,22 @@ fn resolve(program: &str) -> io::Result<PathBuf> {
             if candidate.extension().is_none() && candidate.with_extension("exe").is_file() {
                 return Ok(candidate.with_extension("exe"));
             }
+            #[cfg(windows)]
+            if program.eq_ignore_ascii_case(crate::model::CURSOR_PROGRAM) {
+                let shim = candidate.with_extension("cmd");
+                if shim.is_file() {
+                    return Ok(shim);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    if program.eq_ignore_ascii_case(crate::model::CURSOR_PROGRAM)
+        && let Some(base) = env::var_os("LOCALAPPDATA")
+    {
+        let candidate = PathBuf::from(base).join(r"cursor-agent\cursor-agent.cmd");
+        if candidate.is_absolute() && candidate.is_file() {
+            return Ok(candidate);
         }
     }
     Err(io::Error::new(

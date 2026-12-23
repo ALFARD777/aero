@@ -10,15 +10,19 @@ pub enum Provider {
 
 impl Provider {
     pub fn for_agent(agent: &Agent) -> Option<Self> {
-        [Self::Codex, Self::Copilot, Self::Claude]
+        let preset = crate::model::presets()
             .into_iter()
-            .zip(crate::model::presets())
-            .find_map(|(provider, preset)| {
-                (agent.id == preset.id
+            .find(|preset| {
+                agent.id == preset.id
                     && agent.program == preset.program
-                    && agent.args == preset.args)
-                    .then_some(provider)
-            })
+                    && agent.args == preset.args
+            })?;
+        match preset.id.as_str() {
+            "codex" => Some(Self::Codex),
+            "copilot" => Some(Self::Copilot),
+            "claude" => Some(Self::Claude),
+            _ => None,
+        }
     }
 
     pub fn name(self) -> &'static str {

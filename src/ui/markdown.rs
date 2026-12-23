@@ -1,4 +1,4 @@
-use super::chrome::{LINE, WELL};
+use super::chrome::{line_color, well_color};
 use crate::locale::tr;
 use eframe::egui::{self, Align, Frame, Layout, Margin, Stroke, Ui, vec2};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
@@ -366,16 +366,16 @@ fn table(
         .auto_shrink([false, true])
         .show(ui, |ui| {
             Frame::new()
-                .stroke(Stroke::new(1.0_f32, LINE))
+                .stroke(Stroke::new(1.0_f32, line_color()))
                 .corner_radius(6)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for (index, row) in rows.iter().enumerate() {
                         Frame::new()
                             .fill(if index == 0 {
-                                WELL.lerp_to_gamma(LINE, 0.5)
+                                well_color().lerp_to_gamma(line_color(), 0.5)
                             } else if index % 2 == 0 {
-                                WELL
+                                well_color()
                             } else {
                                 egui::Color32::TRANSPARENT
                             })

@@ -43,7 +43,7 @@ impl Child {
 
     fn status(&self, permission: bool) -> (&'static str, egui::Color32) {
         if self.stopping {
-            return (tr("Остановка…", "Stopping…"), QUIET);
+            return (tr("Остановка…", "Stopping…"), quiet_color());
         }
         if permission || self.state() == "requires_action" {
             return (
@@ -54,15 +54,15 @@ impl Child {
         match (self.state(), self.state["stopReason"].as_str()) {
             ("running", _) => (tr("Работает", "Working"), mint()),
             ("idle", Some("end_turn")) => (tr("Завершил работу", "Finished"), mint()),
-            ("idle", Some("cancelled")) => (tr("Остановлен", "Stopped"), QUIET),
+            ("idle", Some("cancelled")) => (tr("Остановлен", "Stopped"), quiet_color()),
             ("idle", Some("error" | "refusal")) => {
-                (tr("Не завершил задачу", "Did not finish"), RED)
+                (tr("Не завершил задачу", "Did not finish"), red_color())
             }
             ("idle", Some("max_tokens" | "max_turn_requests")) => {
-                (tr("Достиг лимита", "Reached limit"), RED)
+                (tr("Достиг лимита", "Reached limit"), red_color())
             }
-            ("idle", _) => (tr("Не выполняет задачу", "Idle"), QUIET),
-            _ => (tr("Статус неизвестен", "Status unknown"), QUIET),
+            ("idle", _) => (tr("Не выполняет задачу", "Idle"), quiet_color()),
+            _ => (tr("Статус неизвестен", "Status unknown"), quiet_color()),
         }
     }
 }
@@ -317,7 +317,7 @@ impl Subagents {
             } else {
                 tr("Сообщение между агентами", "Inter-agent message").into()
             };
-            ui.label(RichText::new(label).small().color(QUIET));
+            ui.label(RichText::new(label).small().color(quiet_color()));
             ui.add(egui::Label::new(&message.text).wrap().selectable(true));
             ui.add_space(8.0);
         }
@@ -371,11 +371,11 @@ impl Aero {
             .and_then(|chat| chat.session.as_deref());
         let mut contents = |ui: &mut Ui| {
             let visible = ui.max_rect();
-            ui.painter().rect_filled(visible, 0, SIDE);
+            ui.painter().rect_filled(visible, 0, side_color());
             ui.painter().vline(
                 visible.left(),
                 visible.y_range(),
-                egui::Stroke::new(1.0_f32, LINE),
+                egui::Stroke::new(1.0_f32, line_color()),
             );
             let inset = Rect::from_min_max(
                 visible.min + vec2(13.0, 10.0),
@@ -418,7 +418,7 @@ fn render_panel(ui: &mut Ui, runtime: &mut Runtime, root: Option<&str>, motion: 
         ui.label(
             RichText::new(subagents.children.len().to_string())
                 .small()
-                .color(QUIET),
+                .color(quiet_color()),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if icon(
@@ -453,7 +453,7 @@ fn render_panel(ui: &mut Ui, runtime: &mut Runtime, root: Option<&str>, motion: 
                         );
                         let row = ui.add_sized(
                             [ui.available_width(), 32.0],
-                            egui::Button::new(RichText::new(child.name()).color(TEXT))
+                            egui::Button::new(RichText::new(child.name()).color(text_color()))
                                 .truncate()
                                 .selected(selected),
                         );
@@ -467,7 +467,7 @@ fn render_panel(ui: &mut Ui, runtime: &mut Runtime, root: Option<&str>, motion: 
                         if child.depth > 0 {
                             ui.painter().line_segment(
                                 [pos2(branch.left(), y), pos2(x - 3.0, y)],
-                                egui::Stroke::new(1.0_f32, LINE),
+                                egui::Stroke::new(1.0_f32, line_color()),
                             );
                         }
                         ui.painter().circle_filled(pos2(x, y), 2.5 + focus, color);
@@ -518,10 +518,10 @@ fn render_panel(ui: &mut Ui, runtime: &mut Runtime, root: Option<&str>, motion: 
         .id_salt(("subagent-details", root, &child.id))
         .show(ui, |ui| {
             if let Some(description) = &child.description {
-                ui.label(RichText::new(description).color(QUIET));
+                ui.label(RichText::new(description).color(quiet_color()));
             }
             if let Some(error) = child.state["error"]["message"].as_str() {
-                ui.colored_label(RED, error);
+                ui.colored_label(red_color(), error);
             }
             for request in &runtime.permissions {
                 if request.child.as_deref() == Some(&child.id) {
@@ -564,7 +564,7 @@ fn render_panel(ui: &mut Ui, runtime: &mut Runtime, root: Option<&str>, motion: 
                 subagents.transcript(ui, &child.messages, Some(&child.id), root);
             } else {
                 ui.add_space(6.0);
-                ui.label(RichText::new(tr("Сообщений пока нет", "No messages yet")).color(QUIET));
+                ui.label(RichText::new(tr("Сообщений пока нет", "No messages yet")).color(quiet_color()));
             }
         });
 }
@@ -580,7 +580,7 @@ pub(super) fn root_messages(ui: &mut Ui, runtime: &Runtime, root: Option<&str>) 
     }
 }
 
-fn animations_enabled() -> bool {
+pub(super) fn animations_enabled() -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{

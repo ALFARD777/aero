@@ -1,24 +1,30 @@
+mod appearance;
 mod mcp_editor;
 mod skills_editor;
 
 use super::{
     Aero,
     chrome::{
-        self, CONTROL_HEIGHT, DEFAULT_ACCENT, Icon, QUIET, RED, TEXT, TEXT_FIELD_MARGIN, icon,
-        semibold, set_accent, text_field, theme,
+        self, CONTROL_HEIGHT, Icon, TEXT_FIELD_MARGIN, icon, quiet_color, red_color, semibold,
+        text_color, text_field,
     },
 };
 use crate::{
-    locale::{Language, set_language, tr},
+    locale::tr,
     model::{self, Agent, Store},
 };
-use eframe::egui::{self, Align, Context, Layout, Ui, Vec2};
+use eframe::egui::{
+    self, Align, Align2, Context, FontFamily, FontId, Frame, Key, Layout, Margin, Modifiers,
+    Response, RichText, Stroke, Ui, vec2,
+};
 use uuid::Uuid;
 
 #[derive(Default)]
 pub(super) struct SettingsView {
     pub(super) open: bool,
     tab: Tab,
+    focus_tab: bool,
+    accent_hex: String,
     agent_form: Option<AgentForm>,
     mcp: mcp_editor::Editor,
     skills: skills_editor::Editor,
@@ -28,22 +34,58 @@ impl SettingsView {
     pub(super) fn open(&mut self) {
         self.mcp.refresh_on_open();
         self.skills.refresh();
+        self.focus_tab = true;
         self.open = true;
     }
 
-    pub(super) fn close(&mut self) {
+    fn dismiss_confirmation(&mut self) -> bool {
+        match self.tab {
+            Tab::Appearance => false,
+            Tab::Agents => self
+                .agent_form
+                .as_mut()
+                .is_some_and(|form| std::mem::take(&mut form.confirm_delete)),
+            Tab::Mcp => self.mcp.dismiss_confirmation(),
+            Tab::Skills => self.skills.dismiss_confirmation(),
+        }
+    }
+
+    fn select(&mut self, tab: Tab) {
+        if self.tab != tab {
+            self.dismiss_confirmation();
+            self.mcp.leave();
+            self.tab = tab;
+        }
+    }
+
+    fn close(&mut self) {
+        self.dismiss_confirmation();
         self.mcp.leave();
         self.open = false;
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, Hash, PartialEq, Default)]
 enum Tab {
     #[default]
     Appearance,
     Agents,
-    Mcp,
     Skills,
+    Mcp,
+}
+
+fn tabs() -> [(Tab, Icon, &'static str, Key); 4] {
+    [
+        (
+            Tab::Appearance,
+            Icon::Appearance,
+            tr("Внешний вид", "Appearance"),
+            Key::Num1,
+        ),
+        (Tab::Agents, Icon::Agents, tr("Агенты", "Agents"), Key::Num2),
+        (Tab::Skills, Icon::Skills, tr("Скиллы", "Skills"), Key::Num3),
+        (Tab::Mcp, Icon::Connect, tr("MCP", "MCP"), Key::Num4),
+    ]
 }
 
 #[derive(Default)]
@@ -52,287 +94,296 @@ struct AgentForm {
     name: String,
     program: String,
     args: Vec<String>,
+    focus_name: bool,
     confirm_delete: bool,
 }
 
 impl Aero {
+    fn close_settings(&mut self) {
+        self.settings_view.close();
+        self.focus_input = self.state.selected.is_some();
+    }
+
+    pub(super) fn settings_shortcuts(&mut self, ctx: &Context) {
+        self.settings_zoom_shortcuts(ctx);
+        if egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if !self.settings_view.dismiss_confirmation() {
+                self.close_settings();
+            }
+            return;
+        }
+        for (tab, _, _, key) in tabs() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key)) {
+                self.settings_view.select(tab);
+                self.settings_view.focus_tab = true;
+                return;
+            }
+        }
+    }
+
     pub(super) fn settings_page(&mut self, ctx: &Context) {
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(chrome::BASE)
-                    .inner_margin(egui::Margin::symmetric(20, 16)),
-            )
-            .show(ctx, |ui| {
+        let wide = ctx.content_rect().width() >= 840.0;
+        if wide {
+            egui::SidePanel::left("settings-navigation")
+                .resizable(false)
+                .exact_width(224.0)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(chrome::side_color()).inner_margin(12))
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.settings_navigation(ui, true));
+                });
+        } else {
+            egui::TopBottomPanel::top("settings-navigation-compact")
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(chrome::side_color())
+                        .inner_margin(Margin::symmetric(8, 4)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| self.settings_navigation(ui, false));
+                });
+        }
+        let outer = Frame::new()
+            .fill(chrome::side_color())
+            .inner_margin(Margin {
+                left: if wide { 0 } else { 8 },
+                right: 8,
+                top: if wide { 8 } else { 4 },
+                bottom: 8,
+            });
+        let body = Frame::new()
+            .fill(chrome::base_color())
+            .corner_radius(16)
+            .inner_margin(8);
+        egui::CentralPanel::default().frame(outer).show(ctx, |ui| {
+            body.show(ui, |ui| self.settings_panel(ui));
+        });
+    }
+
+    fn settings_panel(&mut self, ui: &mut Ui) {
+        ui.set_min_size(ui.available_size());
+        let tab = self.settings_view.tab;
+        let editing = match tab {
+            Tab::Appearance => false,
+            Tab::Agents => self.settings_view.agent_form.is_some(),
+            Tab::Mcp => self.settings_view.mcp.is_editing(),
+            Tab::Skills => self.settings_view.skills.is_editing(),
+        };
+        egui::ScrollArea::vertical()
+            .id_salt(("settings-content", tab, editing))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let inset = if ui.available_width() >= 700.0 {
+                    24.0
+                } else {
+                    12.0
+                };
+                let width = (ui.available_width() - 2.0 * inset).clamp(1.0, 800.0);
                 ui.vertical_centered(|ui| {
-                    let width = ui.available_width().min(660.0);
                     ui.allocate_ui_with_layout(
-                        egui::vec2(width, ui.available_height()),
+                        vec2(width, 0.0),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .button(tr("Назад", "Back"))
-                                    .on_hover_text(tr(
-                                        "Вернуться к чатам (Esc)",
-                                        "Back to chats (Esc)",
-                                    ))
-                                    .clicked()
-                                {
-                                    self.settings_view.close();
-                                    self.focus_input = self.state.selected.is_some();
-                                }
-                                ui.label(
-                                    semibold(tr("Настройки", "Settings")).size(24.0).color(TEXT),
-                                );
-                            });
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                for (tab, label) in [
-                                    (Tab::Appearance, tr("Внешний вид", "Appearance")),
-                                    (Tab::Agents, tr("Агенты", "Agents")),
-                                    (Tab::Skills, tr("Скиллы", "Skills")),
-                                    (Tab::Mcp, tr("MCP", "MCP")),
-                                ] {
-                                    if ui
-                                        .selectable_label(self.settings_view.tab == tab, label)
-                                        .clicked()
-                                    {
-                                        if self.settings_view.tab != tab {
-                                            self.settings_view.mcp.leave();
-                                        }
-                                        self.settings_view.tab = tab;
-                                    }
-                                }
-                            });
-                            ui.separator();
-                            let tab = self.settings_view.tab;
-                            let editing = match tab {
-                                Tab::Appearance => false,
-                                Tab::Agents => self.settings_view.agent_form.is_some(),
-                                Tab::Mcp => self.settings_view.mcp.is_editing(),
-                                Tab::Skills => self.settings_view.skills.is_editing(),
-                            };
-                            egui::ScrollArea::vertical()
-                                .id_salt(("settings-content", tab as u8, editing))
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.add_space(8.0);
-                                    if let Some(error) = &self.storage_error {
-                                        ui.colored_label(RED, error);
-                                    }
-                                    let writable = self.store.is_some();
-                                    match tab {
-                                        Tab::Appearance => self.appearance(ui),
-                                        Tab::Agents => {
-                                            ui.add_enabled_ui(writable, |ui| self.agents(ui)).inner
-                                        }
-                                        Tab::Mcp => match Store::mcp_path() {
-                                            Ok(path) => {
-                                                self.settings_view.mcp.show(ui, &path, writable)
-                                            }
-                                            Err(error) => {
-                                                ui.colored_label(RED, error.to_string());
-                                            }
-                                        },
-                                        Tab::Skills => match Store::data_dir() {
-                                            Ok(path) => self.settings_view.skills.show(
-                                                ui,
-                                                &path.join("skills"),
-                                                writable,
-                                            ),
-                                            Err(error) => {
-                                                ui.colored_label(RED, error.to_string());
-                                            }
-                                        },
-                                    }
-                                    ui.add_space(8.0);
-                                });
+                            ui.set_width(width);
+                            ui.add_space(10.0);
+                            self.settings_content(ui, tab);
+                            ui.add_space(12.0);
                         },
                     );
                 });
+                // Re-reading a response during a click can revoke focus requested by the popup.
+                if !ui.input(|i| i.pointer.any_click())
+                    && let Some(id) = ui.memory(|m| m.focused())
+                    && let Some(focus) = ui.ctx().read_response(id)
+                    && focus.gained_focus()
+                    && focus.layer_id == ui.layer_id()
+                    && ui.min_rect().contains(focus.rect.center())
+                {
+                    focus.scroll_to_me(None);
+                }
             });
     }
 
-    fn appearance(&mut self, ui: &mut Ui) {
-        heading(ui, tr("Внешний вид", "Appearance"));
-        let presets = [
-            ([152, 228, 202], tr("Мята", "Mint")),
-            ([125, 190, 255], tr("Небо", "Sky")),
-            ([180, 160, 255], tr("Сирень", "Lilac")),
-            ([255, 150, 190], tr("Роза", "Rose")),
-            ([255, 176, 110], tr("Мандарин", "Tangerine")),
-            ([240, 214, 110], tr("Лимон", "Lemon")),
-            ([140, 220, 120], tr("Трава", "Grass")),
-        ];
-        let settings = &mut self.state.settings;
-        let before = settings.clone();
-        ui.label(semibold(tr("Язык интерфейса", "Interface language")));
-        ui.horizontal_wrapped(|ui| {
-            for (language, label) in [
-                (Language::Ru, tr("Русский", "Russian")),
-                (Language::En, tr("Английский", "English")),
-            ] {
-                if ui
-                    .selectable_label(settings.language == language, label)
-                    .clicked()
-                {
-                    settings.language = language;
-                }
-            }
-        });
-        section_break(ui);
-        ui.label(semibold(tr("Акцентный цвет", "Accent color")));
-        ui.horizontal_wrapped(|ui| {
-            for (rgb, name) in presets {
-                let (rect, response) =
-                    ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::click());
-                let selected = settings.accent == rgb;
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::SelectableLabel,
-                        true,
-                        selected,
-                        name,
-                    )
-                });
-                let color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                ui.painter().circle_filled(rect.center(), 10.0, color);
-                if selected || response.hovered() || response.has_focus() {
-                    ui.painter().circle_stroke(
-                        rect.center(),
-                        12.5,
-                        egui::Stroke::new(
-                            1.5_f32,
-                            if selected || response.has_focus() {
-                                TEXT
-                            } else {
-                                QUIET
-                            },
-                        ),
-                    );
-                }
-                if response.on_hover_text(name).clicked() {
-                    settings.accent = rgb;
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label(tr("Свой цвет", "Custom color"));
-            ui.color_edit_button_srgb(&mut settings.accent)
-                .labelled_by(label.id);
-            if ui
-                .add_enabled(
-                    settings.accent != DEFAULT_ACCENT,
-                    egui::Button::new(tr("Сбросить цвет", "Reset color")),
-                )
-                .clicked()
-            {
-                settings.accent = DEFAULT_ACCENT;
-            }
-        });
-        section_break(ui);
-        ui.label(semibold(tr("Масштаб интерфейса", "Interface zoom")));
-        ui.horizontal_wrapped(|ui| {
-            let percent = (settings.zoom * 100.0).round() as i32;
-            if ui
-                .add_enabled(percent > 80, egui::Button::new("−"))
-                .on_hover_text(tr("Уменьшить масштаб", "Zoom out"))
-                .clicked()
-            {
-                settings.zoom = (percent - 10) as f32 / 100.0;
-            }
-            ui.add_sized([48.0, 30.0], egui::Label::new(format!("{percent}%")));
-            if ui
-                .add_enabled(percent < 150, egui::Button::new("+"))
-                .on_hover_text(tr("Увеличить масштаб", "Zoom in"))
-                .clicked()
-            {
-                settings.zoom = (percent + 10) as f32 / 100.0;
-            }
-            if ui
-                .add_enabled(
-                    percent != 100,
-                    egui::Button::new(tr("Вернуть 100%", "Reset to 100%")),
-                )
-                .clicked()
-            {
-                settings.zoom = 1.0;
-            }
-        });
-        if settings.accent != before.accent {
-            set_accent(settings.accent);
-            theme(ui.ctx());
-            self.changed();
+    fn settings_content(&mut self, ui: &mut Ui, tab: Tab) {
+        if let Some(error) = &self.storage_error {
+            ui.colored_label(red_color(), error);
         }
-        if self.state.settings.zoom != before.zoom {
-            ui.ctx().set_zoom_factor(self.state.settings.zoom);
-            self.changed();
-        }
-        if self.state.settings.language != before.language {
-            set_language(self.state.settings.language);
-            ui.ctx().request_repaint();
-            self.changed();
+        let writable = self.store.is_some();
+        match tab {
+            Tab::Appearance => self.appearance(ui),
+            Tab::Agents => self.agents(ui, writable),
+            Tab::Mcp => match Store::mcp_path() {
+                Ok(path) => self.settings_view.mcp.show(ui, &path, writable),
+                Err(error) => {
+                    ui.colored_label(red_color(), error.to_string());
+                }
+            },
+            Tab::Skills => match Store::data_dir() {
+                Ok(path) => self
+                    .settings_view
+                    .skills
+                    .show(ui, &path.join("skills"), writable),
+                Err(error) => {
+                    ui.colored_label(red_color(), error.to_string());
+                }
+            },
         }
     }
 
-    fn agents(&mut self, ui: &mut Ui) {
-        heading(ui, tr("Профили агентов", "Agent profiles"));
+    fn settings_navigation(&mut self, ui: &mut Ui, wide: bool) {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        let back = tr("Вернуться к чатам (Esc)", "Back to chats (Esc)");
+        let response = if wide {
+            chrome::wide_button(
+                ui,
+                Icon::Back,
+                tr("К чатам", "Back to chats"),
+                tr("Esc", "Esc"),
+            )
+            .on_hover_text(back)
+        } else {
+            icon(ui, Icon::Back, back, CONTROL_HEIGHT)
+        };
+        if response.clicked() {
+            self.close_settings();
+        }
+        if wide {
+            ui.add_space(14.0);
+            Frame::new()
+                .inner_margin(Margin::symmetric(8, 0))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(tr("Настройки", "Settings"))
+                            .family(FontFamily::Name("display".into()))
+                            .size(24.0)
+                            .color(text_color()),
+                    );
+                });
+            ui.add_space(10.0);
+        }
+        let icons = wide || ui.available_size_before_wrap().x >= 436.0;
+        let focus = std::mem::take(&mut self.settings_view.focus_tab);
+        for (tab, kind, label, key) in tabs() {
+            let selected = self.settings_view.tab == tab;
+            let width = if wide {
+                ui.available_width()
+            } else {
+                let font = FontId::new(13.5, FontFamily::Name("medium".into()));
+                let text = ui
+                    .painter()
+                    .layout_no_wrap(label.into(), font, text_color());
+                text.size().x + if icons { 44.0 } else { 24.0 }
+            };
+            let row = chrome::navigation_row(ui, label, icons.then_some(kind), selected, width);
+            if focus && selected {
+                row.request_focus();
+            }
+            let hint = ui
+                .ctx()
+                .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, key));
+            if wide {
+                ui.painter().text(
+                    row.rect.right_center() - vec2(12.0, 0.0),
+                    Align2::RIGHT_CENTER,
+                    &hint,
+                    FontId::proportional(11.5),
+                    quiet_color(),
+                );
+            }
+            if row.on_hover_text(format!("{label} ({hint})")).clicked() {
+                self.settings_view.select(tab);
+            }
+        }
+    }
+
+    fn agents(&mut self, ui: &mut Ui, writable: bool) {
         let draft = &mut self.settings_view.agent_form;
         let Some(form) = draft else {
-            ui.label(semibold(tr("Встроенные", "Built-in")));
-            for agent in model::presets() {
-                profile_row(
-                    ui,
-                    &agent.name,
-                    &format!("{} {}", agent.program, agent.args.join(" ")),
-                    false,
-                );
-                ui.separator();
+            let add = page_header(
+                ui,
+                tr("Профили агентов", "Agent profiles"),
+                |ui| primary(ui, writable, tr("Добавить профиль", "Add profile")),
+            );
+            if add.clicked() {
+                *draft = Some(AgentForm {
+                    focus_name: true,
+                    ..Default::default()
+                });
             }
-            section_break(ui);
-            ui.label(semibold(tr("Свои профили", "Custom profiles")));
-            for agent in &self.state.agents {
-                if profile_row(ui, &agent.name, &agent.program, true) {
+            ui.add_space(8.0);
+            section_title(ui, tr("Свои профили", "Custom profiles"));
+            if self.state.agents.is_empty() {
+                description(
+                    ui,
+                    tr(
+                        "Добавьте агента с поддержкой ACP через stdio. Для запуска понадобится команда или путь к программе.",
+                        "Add an agent that supports ACP over stdio. You’ll need its launch command or executable path.",
+                    ),
+                );
+            }
+            for (index, agent) in self.state.agents.iter().enumerate() {
+                if index > 0 {
+                    ui.separator();
+                }
+                if profile_row(ui, &agent.name, &agent.program, writable) {
                     *draft = Some(AgentForm {
                         id: Some(agent.id.clone()),
                         name: agent.name.clone(),
                         program: agent.program.clone(),
                         args: agent.args.clone(),
+                        focus_name: true,
                         confirm_delete: false,
                     });
                 }
-                ui.separator();
             }
-            if ui
-                .add(primary(tr("Добавить профиль", "Add profile")))
-                .clicked()
-            {
-                *draft = Some(AgentForm::default());
+            section_break(ui);
+            section_title(ui, tr("Встроенные", "Built-in"));
+            for (index, agent) in model::presets().into_iter().enumerate() {
+                if index > 0 {
+                    ui.separator();
+                }
+                let command = format!("{} {}", agent.program, agent.args.join(" "));
+                profile_row(ui, &agent.name, &command, false);
             }
             return;
         };
-        ui.label(semibold(if form.id.is_some() {
-            tr("Редактировать профиль", "Edit profile")
-        } else {
-            tr("Новый профиль", "New profile")
-        }));
-        field(
+        heading(
+            ui,
+            if form.id.is_some() {
+                tr("Редактировать профиль", "Edit profile")
+            } else {
+                tr("Новый профиль", "New profile")
+            },
+        );
+        description(
+            ui,
+            tr(
+                "Агент должен поддерживать ACP через stdio. Изменения не затронут существующие чаты.",
+                "The agent must support ACP over stdio. Changes won’t affect existing chats.",
+            ),
+        );
+        ui.add_space(8.0);
+        let name = field(
             ui,
             tr("Название", "Name"),
             &mut form.name,
             tr("Мой агент", "My agent"),
         );
-        field(
+        if std::mem::take(&mut form.focus_name) {
+            name.request_focus();
+        }
+        executable_field(
             ui,
             tr("Исполняемый файл или команда", "Executable or command"),
             &mut form.program,
-            "agent.exe",
+            tr("agent.exe", "agent.exe"),
         );
         arguments(ui, &mut form.args);
-        ui.add_space(8.0);
-        let mut saved = false;
-        let mut closed = false;
+        section_break(ui);
         if form.confirm_delete {
             description(
                 ui,
@@ -341,76 +392,125 @@ impl Aero {
                     "Remove this profile from the list? Existing chats will keep it.",
                 ),
             );
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button(egui::RichText::new(tr("Удалить профиль", "Delete profile")).color(RED))
-                    .clicked()
-                {
+            match delete_buttons(ui, writable, tr("Удалить профиль", "Delete profile"))
+            {
+                Some(true) => {
                     self.state
                         .agents
                         .retain(|agent| Some(&agent.id) != form.id.as_ref());
-                    saved = true;
+                    *draft = None;
+                    self.changed();
                 }
-                if ui.button(tr("Отмена", "Cancel")).clicked() {
-                    form.confirm_delete = false;
-                }
-            });
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                let valid = !form.name.trim().is_empty() && !form.program.trim().is_empty();
-                if ui
-                    .add_enabled(valid, primary(tr("Сохранить профиль", "Save profile")))
-                    .clicked()
-                {
-                    let agent = Agent {
-                        id: form
-                            .id
-                            .clone()
-                            .unwrap_or_else(|| Uuid::new_v4().to_string()),
-                        name: form.name.trim().into(),
-                        program: form.program.trim().into(),
-                        args: std::mem::take(&mut form.args),
-                    };
-                    if let Some(existing) = self
-                        .state
-                        .agents
-                        .iter_mut()
-                        .find(|existing| existing.id == agent.id)
-                    {
-                        *existing = agent;
-                    } else {
-                        self.state.agents.push(agent);
-                    }
-                    saved = true;
-                }
-                closed = ui.button(tr("Отмена", "Cancel")).clicked();
-                if form.id.is_some() && ui.button(tr("Удалить…", "Delete…")).clicked() {
-                    form.confirm_delete = true;
-                }
-            });
+                Some(false) => form.confirm_delete = false,
+                None => {}
+            }
+            return;
         }
-        if saved || closed {
-            *draft = None;
-        }
-        if saved {
-            self.changed();
+        let valid = writable && !form.name.trim().is_empty() && !form.program.trim().is_empty();
+        match form_actions(
+            ui,
+            tr("Сохранить профиль", "Save profile"),
+            valid,
+            form.id.is_some(),
+            tr(
+                "Укажите название и команду запуска.",
+                "Enter a name and a launch command.",
+            ),
+        ) {
+            FormAction::Save => {
+                let agent = Agent {
+                    id: form
+                        .id
+                        .clone()
+                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    name: form.name.trim().into(),
+                    program: form.program.trim().into(),
+                    args: std::mem::take(&mut form.args),
+                };
+                if let Some(existing) = self.state.agents.iter_mut().find(|a| a.id == agent.id) {
+                    *existing = agent;
+                } else {
+                    self.state.agents.push(agent);
+                }
+                *draft = None;
+                self.changed();
+            }
+            FormAction::Cancel => *draft = None,
+            FormAction::Delete => form.confirm_delete = true,
+            FormAction::None => {}
         }
     }
 }
 
 fn heading(ui: &mut Ui, title: &str) {
-    ui.label(semibold(title).size(20.0).color(TEXT));
-    ui.add_space(12.0);
+    ui.label(semibold(title).size(24.0).color(text_color()));
+}
+
+fn page_header<R>(ui: &mut Ui, title: &str, action: impl FnOnce(&mut Ui) -> R) -> R {
+    if ui.available_width() < 384.0 {
+        heading(ui, title);
+        return action(ui);
+    }
+    ui.horizontal(|ui| {
+        heading(ui, title);
+        ui.with_layout(Layout::right_to_left(Align::Center), action)
+            .inner
+    })
+    .inner
+}
+
+fn section_title(ui: &mut Ui, title: &str) {
+    ui.label(semibold(title).size(16.0).color(text_color()));
 }
 
 fn description(ui: &mut Ui, text: &str) {
-    ui.label(egui::RichText::new(text).color(QUIET));
+    ui.label(RichText::new(text).size(13.5).color(quiet_color()));
 }
 
 fn section_break(ui: &mut Ui) {
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(8.0);
+    ui.add(egui::Separator::default().spacing(14.0));
+}
+
+fn choices<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let before = *value;
+    Frame::new()
+        .fill(chrome::side_color())
+        .corner_radius(10)
+        .inner_margin(3)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.spacing_mut().interact_size.y = 30.0;
+            ui.spacing_mut().button_padding = vec2(4.0, 4.0);
+            ui.visuals_mut().selection.bg_fill = chrome::active();
+            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+            ui.horizontal(|ui| {
+                let count = options.len() as f32;
+                let width =
+                    (ui.available_width() - (count - 1.0) * ui.spacing().item_spacing.x) / count;
+                for &(option, label) in options {
+                    let selected = *value == option;
+                    let text = if selected {
+                        semibold(label).size(13.5).color(text_color())
+                    } else {
+                        RichText::new(label).color(quiet_color())
+                    };
+                    let button = egui::Button::selectable(selected, text).corner_radius(7);
+                    let response = ui.add_sized([width, 30.0], button);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::RadioButton,
+                            ui.is_enabled(),
+                            selected,
+                            label,
+                        )
+                    });
+                    if response.clicked() {
+                        *value = option;
+                    }
+                }
+            });
+        });
+    *value != before
 }
 
 fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> egui::Response {
@@ -423,20 +523,124 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> egui::Resp
     .labelled_by(label.id)
 }
 
-fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(semibold(text).color(TEXT)).fill(chrome::active())
+fn executable_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
+    let label = ui.label(semibold(label));
+    ui.horizontal(|ui| {
+        let width = ui.available_width()
+            - CONTROL_HEIGHT
+            - ui.spacing().item_spacing.x
+            - TEXT_FIELD_MARGIN.sum().x;
+        ui.add(text_field(value).hint_text(hint).desired_width(width))
+            .labelled_by(label.id);
+        if icon(
+            ui,
+            Icon::Open,
+            tr("Выбрать файл…", "Browse…"),
+            CONTROL_HEIGHT,
+        )
+        .clicked()
+            && let Some(path) = rfd::FileDialog::new().pick_file()
+        {
+            *value = path.to_string_lossy().into_owned();
+        }
+    });
+}
+
+fn primary(ui: &mut Ui, enabled: bool, text: &str) -> Response {
+    ui.scope(|ui| {
+        if !enabled {
+            ui.visuals_mut().disabled_alpha = 0.75;
+            return ui.add_enabled(
+                false,
+                egui::Button::new(semibold(text).color(quiet_color())).stroke(Stroke::NONE),
+            );
+        }
+        let accent = chrome::mint();
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.weak_bg_fill = accent;
+        widgets.inactive.bg_stroke = Stroke::NONE;
+        widgets.hovered.weak_bg_fill = accent.lerp_to_gamma(text_color(), 0.15);
+        widgets.hovered.bg_stroke = Stroke::new(1.0_f32, text_color());
+        widgets.active.weak_bg_fill = accent.lerp_to_gamma(text_color(), 0.25);
+        ui.add(egui::Button::new(
+            semibold(text).color(chrome::base_color()),
+        ))
+    })
+    .inner
+}
+
+enum FormAction {
+    None,
+    Save,
+    Cancel,
+    Delete,
+}
+
+fn form_actions(ui: &mut Ui, save: &str, valid: bool, editing: bool, required: &str) -> FormAction {
+    let mut action = FormAction::None;
+    ui.horizontal_wrapped(|ui| {
+        let submit = primary(ui, valid, save)
+            .on_hover_text(tr("Сохранить (Ctrl+Enter)", "Save (Ctrl+Enter)"))
+            .on_disabled_hover_text(required);
+        if submit.clicked()
+            || (valid
+                && ui.is_enabled()
+                && !egui::Popup::is_any_open(ui.ctx())
+                && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)))
+        {
+            action = FormAction::Save;
+        }
+        if ui.button(tr("Отмена", "Cancel")).clicked() {
+            action = FormAction::Cancel;
+        }
+        if editing {
+            let delete =
+                egui::Button::new(RichText::new(tr("Удалить…", "Delete…")).color(red_color()))
+                    .frame_when_inactive(false);
+            let response = if ui.available_size_before_wrap().x >= 108.0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(delete))
+                    .inner
+            } else {
+                ui.add(delete)
+            };
+            if response.clicked() {
+                action = FormAction::Delete;
+            }
+        }
+    });
+    action
+}
+
+fn delete_buttons(ui: &mut Ui, enabled: bool, label: &str) -> Option<bool> {
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(tr("Отмена", "Cancel")).clicked() {
+            return Some(false);
+        }
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(semibold(label).color(red_color())),
+        )
+        .clicked()
+        .then_some(true)
+    })
+    .inner
 }
 
 fn profile_row(ui: &mut Ui, name: &str, detail: &str, editable: bool) -> bool {
     ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+        vec2(ui.available_width(), 42.0),
         Layout::right_to_left(Align::Center),
         |ui| {
             let edit = editable && ui.button(tr("Изменить", "Edit")).clicked();
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
                 ui.add(egui::Label::new(semibold(name)).truncate())
                     .on_hover_text(name);
-                ui.add(egui::Label::new(egui::RichText::new(detail).small().color(QUIET)).truncate());
+                ui.add(
+                    egui::Label::new(RichText::new(detail).monospace().color(quiet_color()))
+                        .truncate(),
+                )
+                .on_hover_text(detail);
             });
             edit
         },
@@ -446,6 +650,14 @@ fn profile_row(ui: &mut Ui, name: &str, detail: &str, editable: bool) -> bool {
 
 fn arguments(ui: &mut Ui, args: &mut Vec<String>) {
     ui.label(semibold(tr("Аргументы запуска", "Launch arguments")));
+    description(
+        ui,
+        tr(
+            "Каждый аргумент вводите в отдельное поле.",
+            "Enter one argument per field.",
+        ),
+    );
+    let id = ui.id().with("arguments");
     let mut remove = None;
     for (index, arg) in args.iter_mut().enumerate() {
         ui.push_id(("argument", index), |ui| {
@@ -457,9 +669,11 @@ fn arguments(ui: &mut Ui, args: &mut Vec<String>) {
                 let hint = format!("{} {}", tr("Аргумент", "Argument"), index + 1);
                 ui.add(
                     text_field(arg)
+                        .id(id.with(index))
                         .desired_width(width)
                         .hint_text(&hint),
-                );
+                )
+                .on_hover_text(hint);
                 if icon(
                     ui,
                     Icon::Close,
@@ -477,6 +691,188 @@ fn arguments(ui: &mut Ui, args: &mut Vec<String>) {
         args.remove(index);
     }
     if ui.button(tr("Добавить аргумент", "Add argument")).clicked() {
+        ui.memory_mut(|m| m.request_focus(id.with(args.len())));
         args.push(String::new());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, FullOutput, PointerButton, Pos2, RawInput, Rect, Shape};
+
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn visible_label(output: &FullOutput, label: &str) -> Rect {
+        output
+            .shapes
+            .iter()
+            .find_map(|item| {
+                let Shape::Text(text) = &item.shape else {
+                    return None;
+                };
+                if text.galley.text() != label {
+                    return None;
+                }
+                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                assert!(
+                    !text.galley.elided && item.clip_rect.contains_rect(rect),
+                    "clipped {label}: {rect:?}"
+                );
+                Some(rect)
+            })
+            .unwrap_or_else(|| panic!("missing {label}"))
+    }
+
+    fn render_settings(
+        ctx: &Context,
+        size: egui::Vec2,
+    ) -> impl Fn(&mut Aero, Vec<Event>) -> FullOutput {
+        move |app, events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.shortcuts(ctx);
+                    if app.settings_view.open {
+                        app.title_bar(ctx);
+                        app.settings_page(ctx);
+                    }
+                },
+            )
+        }
+    }
+
+    fn click(render: &impl Fn(&mut Aero, Vec<Event>) -> FullOutput, app: &mut Aero, pos: Pos2) {
+        for pressed in [true, false] {
+            render(
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn compact_navigation_and_theme_previews_work_at_minimum_width_with_max_zoom() {
+        let ctx = Context::default();
+        let mut app = Aero::with_state(&ctx, Default::default(), None, None);
+        let render = render_settings(&ctx, vec2(680.0, 480.0) / 1.5);
+        render(&mut app, vec![key(Key::Comma, Modifiers::COMMAND)]);
+        let output = render(&mut app, vec![]);
+        let row = visible_label(&output, tr("Агенты", "Agents"));
+        for label in [tr("Скиллы", "Skills"), "MCP"] {
+            assert!(
+                row.y_range()
+                    .contains(visible_label(&output, label).center().y)
+            );
+        }
+        visible_label(&output, tr("Графит", "Graphite"));
+        let pos = visible_label(&output, tr("Светлая", "Light")).center() - vec2(0.0, 48.0);
+        click(&render, &mut app, pos);
+        assert!(app.state.settings.theme == model::Theme::Light);
+        assert!(!ctx.style().visuals.dark_mode);
+        assert!(app.save_at.is_some());
+        render(&mut app, vec![key(Key::Num2, Modifiers::COMMAND)]);
+        assert!(app.settings_view.tab == Tab::Agents);
+        render(&mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(!app.settings_view.open);
+    }
+
+    #[test]
+    fn custom_color_accepts_paste_on_open_and_escape_only_closes_the_picker() {
+        let ctx = Context::default();
+        let mut app = Aero::with_state(&ctx, Default::default(), None, None);
+        let render = render_settings(&ctx, vec2(1080.0, 620.0));
+        app.settings_view.open();
+        let output = render(&mut app, vec![]);
+        click(
+            &render,
+            &mut app,
+            visible_label(&output, "#EB9773").center(),
+        );
+        render(&mut app, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        assert!(ctx.wants_keyboard_input());
+        render(&mut app, vec![Event::Paste("#12abCD".into())]);
+        assert_eq!(app.state.settings.accent, [0x12, 0xab, 0xcd]);
+        render(&mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(app.settings_view.open);
+    }
+
+    #[test]
+    fn zoom_shortcuts_change_the_displayed_and_saved_scale_together() {
+        let ctx = Context::default();
+        let mut app = Aero::with_state(&ctx, Default::default(), None, None);
+        let render = render_settings(&ctx, vec2(1320.0, 820.0));
+        app.settings_view.open();
+        render(&mut app, vec![]);
+        for (shortcut, percent) in [(Key::Equals, 110), (Key::Num0, 100), (Key::Minus, 90)] {
+            render(&mut app, vec![key(shortcut, Modifiers::COMMAND)]);
+            let output = render(&mut app, vec![]);
+            visible_label(&output, &format!("{percent}%"));
+            assert_eq!(ctx.zoom_factor(), percent as f32 / 100.0);
+            assert_eq!(app.state.settings.zoom, ctx.zoom_factor());
+        }
+    }
+
+    #[test]
+    fn escape_dismisses_delete_without_losing_the_profile_and_ctrl_enter_saves_it() {
+        let ctx = Context::default();
+        let mut app = Aero::with_state(&ctx, Default::default(), None, None);
+        app.settings_view.open();
+        app.settings_view.select(Tab::Agents);
+        app.settings_view.agent_form = Some(AgentForm {
+            name: "Custom".into(),
+            id: Some("local".into()),
+            program: "local-acp".into(),
+            focus_name: true,
+            confirm_delete: true,
+            ..Default::default()
+        });
+        let render = |app: &mut Aero, events| {
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.shortcuts(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| app.agents(ui, true));
+                },
+            );
+        };
+        render(&mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(app.settings_view.open);
+        assert!(
+            !app.settings_view
+                .agent_form
+                .as_ref()
+                .unwrap()
+                .confirm_delete
+        );
+        render(&mut app, vec![key(Key::Enter, Modifiers::COMMAND)]);
+        assert!(app.settings_view.agent_form.is_none());
+        assert_eq!(app.state.agents[0].name, "Custom");
+        assert_eq!(app.state.agents[0].program, "local-acp");
     }
 }

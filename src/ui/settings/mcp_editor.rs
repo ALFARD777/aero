@@ -2,8 +2,9 @@ use super::chrome::{CONTROL_HEIGHT, TEXT_FIELD_MARGIN, disclosure_chevron, text_
 #[cfg(windows)]
 mod figma;
 use super::{
-    Icon, RED, arguments, description, field, heading, icon, primary, profile_row,
-    section_break, semibold,
+    FormAction, Icon, arguments, choices, delete_buttons, description, executable_field, field,
+    form_actions, heading, icon, page_header, primary, profile_row, red_color, section_break,
+    section_title, semibold,
 };
 #[cfg(windows)]
 use crate::mcp::oauth;
@@ -35,6 +36,7 @@ struct Login {
 #[derive(Default)]
 struct Form {
     index: Option<usize>,
+    focus_name: bool,
     name: String,
     transport: Option<Transport>,
     command: String,
@@ -52,6 +54,7 @@ impl Form {
     fn edit(index: usize, server: &Server) -> Self {
         let mut form = Self {
             index: Some(index),
+            focus_name: true,
             name: server.name().to_owned(),
             ..Self::default()
         };
@@ -135,6 +138,12 @@ impl Editor {
         self.form.is_some()
     }
 
+    pub(super) fn dismiss_confirmation(&mut self) -> bool {
+        self.form
+            .as_mut()
+            .is_some_and(|form| std::mem::take(&mut form.confirm_delete))
+    }
+
     pub(super) fn refresh_on_open(&mut self) {
         self.leave();
         if self.form.is_none() {
@@ -187,40 +196,56 @@ impl Editor {
             }
             return;
         }
-        heading(ui, tr("Серверы MCP", "MCP servers"));
         #[cfg(windows)]
         let busy = self.login.is_some();
         #[cfg(not(windows))]
         let busy = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    loaded.is_ok() && writable && !busy,
-                    primary(tr("Добавить сервер", "Add server")),
-                )
-                .clicked()
-            {
-                self.form = Some(Form::default());
+        let title = tr("Серверы MCP", "MCP servers");
+        let actions = |ui: &mut Ui| {
+            let add = primary(
+                ui,
+                loaded.is_ok() && writable && !busy,
+                tr("Добавить сервер", "Add server"),
+            );
+            if add.clicked() {
+                self.form = Some(Form {
+                    focus_name: true,
+                    ..Default::default()
+                });
                 self.notice = None;
             }
             if ui
-                .add_enabled(!busy, egui::Button::new(tr("Обновить список", "Reload list")))
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(tr("Обновить список", "Reload list")),
+                )
                 .clicked()
             {
                 *loaded = mcp::load(path);
                 self.notice = None;
             }
-        });
-        #[cfg(windows)]
-        if writable {
-            self.figma.show(ui);
+        };
+        if ui.available_width() >= 504.0 {
+            page_header(ui, title, actions);
+        } else {
+            heading(ui, title);
+            ui.horizontal_wrapped(actions);
         }
-        section_break(ui);
+        if loaded.as_ref().is_ok_and(|servers| !servers.is_empty()) {
+            description(
+                ui,
+                tr(
+                    "Список общий для всех проектов. Изменения применятся при следующем подключении агента.",
+                    "All projects share these servers. Changes take effect the next time an agent connects.",
+                ),
+            );
+        }
+        ui.add_space(8.0);
         if let Some(notice) = &self.notice {
             match notice {
                 Ok(()) => description(ui, tr("Изменения сохранены.", "Changes saved.")),
                 Err(error) => {
-                    ui.colored_label(RED, error);
+                    ui.colored_label(red_color(), error);
                 }
             }
         }
@@ -255,14 +280,18 @@ impl Editor {
         match loaded {
             Ok(servers) => {
                 if servers.is_empty() {
-                    ui.label(semibold(tr(
-                        "Серверы ещё не добавлены",
-                        "No servers added yet",
-                    )));
+                    section_title(ui, tr("Серверы ещё не добавлены", "No servers added yet"));
+                    description(
+                        ui,
+                        tr(
+                            "Подключите локальную программу или удалённый сервер, чтобы дать агентам доступ к его инструментам во всех проектах.",
+                            "Add a local executable or a remote server to make its tools available to agents in all projects.",
+                        ),
+                    );
                 }
                 for (index, server) in servers.iter().enumerate() {
                     if index != 0 {
-                        section_break(ui);
+                        ui.separator();
                     }
                     let (transport, endpoint) = match server {
                         Server::Stdio { command, .. } => (
@@ -295,7 +324,7 @@ impl Editor {
                                 let signed_in = match status {
                                     Ok(signed_in) => signed_in,
                                     Err(error) => {
-                                        ui.colored_label(RED, error);
+                                        ui.colored_label(red_color(), error);
                                         return;
                                     }
                                 };
@@ -360,7 +389,7 @@ impl Editor {
                 }
             }
             Err(error) => {
-                ui.colored_label(RED, error.as_str());
+                ui.colored_label(red_color(), error.as_str());
                 description(
                     ui,
                     tr(
@@ -370,9 +399,15 @@ impl Editor {
                 );
             }
         }
+        #[cfg(windows)]
+        if writable {
+            section_break(ui);
+            self.figma.show(ui);
+        }
         section_break(ui);
         egui::CollapsingHeader::new(tr("Файл конфигурации", "Configuration file"))
             .icon(disclosure_chevron)
+            .id_salt(("mcp-config", loaded.is_err()))
             .default_open(loaded.is_err())
             .show(ui, |ui| {
                 ui.add(
@@ -478,21 +513,17 @@ fn edit(
             ),
         );
         if let Some(Err(error)) = notice {
-            ui.colored_label(RED, error);
+            ui.colored_label(red_color(), error);
         }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(egui::RichText::new(tr("Удалить сервер", "Delete server")).color(RED))
-                .clicked()
-            {
+        match delete_buttons(ui, true, tr("Удалить сервер", "Delete server")) {
+            Some(true) => {
                 let mut updated = servers.to_vec();
                 updated.remove(index);
                 action = EditAction::Save(mcp::save(path, servers, updated));
             }
-            if ui.button(tr("Отмена", "Cancel")).clicked() {
-                form.confirm_delete = false;
-            }
-        });
+            Some(false) => form.confirm_delete = false,
+            None => {}
+        }
     } else {
         let title = if form.index.is_some() {
             tr("Редактировать сервер", "Edit server")
@@ -500,36 +531,32 @@ fn edit(
             tr("Новый сервер", "New server")
         };
         heading(ui, title);
+        ui.add_space(8.0);
         ui.label(semibold(tr("Подключение", "Connection")));
-        ui.horizontal_wrapped(|ui| {
-            for (transport, title) in [
-                (None, tr("Локальная программа", "Local executable")),
+        if choices(
+            ui,
+            &mut form.transport,
+            &[
+                (None, tr("Локально (stdio)", "Local (stdio)")),
                 (Some(Transport::Http), tr("Удалённый HTTP", "Remote HTTP")),
                 (Some(Transport::Sse), tr("SSE (устар.)", "SSE (legacy)")),
-            ] {
-                if ui
-                    .selectable_value(&mut form.transport, transport, title)
-                    .changed()
-                {
-                    form.reveal = false;
-                }
-            }
-        });
-        section_break(ui);
-        field(ui, tr("Название", "Name"), &mut form.name, "local-tools");
+            ],
+        ) {
+            form.reveal = false;
+        }
+        ui.add_space(4.0);
+        let name = field(ui, tr("Название", "Name"), &mut form.name, "local-tools");
+        if std::mem::take(&mut form.focus_name) {
+            name.request_focus();
+        }
 
         if form.transport.is_none() {
-            field(
+            executable_field(
                 ui,
                 tr("Абсолютный путь к программе", "Absolute executable path"),
                 &mut form.command,
                 r"C:\Tools\mcp-server.exe",
             );
-            if ui.button(tr("Выбрать файл…", "Browse…")).clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_file()
-            {
-                form.command = path.to_string_lossy().into_owned();
-            }
             ui.add_space(6.0);
             egui::CollapsingHeader::new(tr("Параметры запуска", "Launch options"))
                 .icon(disclosure_chevron)
@@ -537,7 +564,10 @@ fn edit(
                 .show(ui, |ui| {
                     arguments(ui, &mut form.args);
                     ui.add_space(6.0);
-                    ui.label(semibold(tr("Переменные окружения", "Environment variables")));
+                    ui.label(semibold(tr(
+                        "Переменные окружения",
+                        "Environment variables",
+                    )));
                     settings_pairs(ui, &mut form.env, &mut form.reveal);
                     plain_text_warning(ui);
                 });
@@ -551,14 +581,29 @@ fn edit(
             ui.add_space(6.0);
             if form.transport == Some(Transport::Http) {
                 ui.add_enabled_ui(cfg!(windows), |ui| {
-                    ui.checkbox(&mut form.oauth_enabled, tr("Вход через браузер (OAuth)", "Sign in with browser (OAuth)"));
+                    ui.checkbox(
+                        &mut form.oauth_enabled,
+                        tr("Вход через браузер (OAuth)", "Sign in with browser (OAuth)"),
+                    );
                     if form.oauth_enabled {
                         egui::CollapsingHeader::new(tr("Параметры OAuth", "OAuth options"))
                             .icon(disclosure_chevron)
-                            .default_open(!form.oauth.client_id.is_empty() || !form.oauth.scopes.is_empty())
+                            .default_open(
+                                !form.oauth.client_id.is_empty() || !form.oauth.scopes.is_empty(),
+                            )
                             .show(ui, |ui| {
-                                field(ui, tr("Client ID", "Client ID"), &mut form.oauth.client_id, tr("Автоматическая регистрация", "Automatic registration"));
-                                field(ui, tr("Разрешения (scopes)", "Scopes"), &mut form.oauth.scopes, tr("Запрашиваемые сервером", "As requested by server"));
+                                field(
+                                    ui,
+                                    tr("Client ID", "Client ID"),
+                                    &mut form.oauth.client_id,
+                                    tr("Автоматическая регистрация", "Automatic registration"),
+                                );
+                                field(
+                                    ui,
+                                    tr("Разрешения (scopes)", "Scopes"),
+                                    &mut form.oauth.scopes,
+                                    tr("Запрашиваемые сервером", "As requested by server"),
+                                );
                             });
                     }
                 });
@@ -573,21 +618,32 @@ fn edit(
         }
         section_break(ui);
         if let Some(Err(error)) = notice {
-            ui.colored_label(RED, error);
+            ui.colored_label(red_color(), error);
         }
-        ui.horizontal_wrapped(|ui| {
-            let endpoint = if form.transport.is_none() {
-                &form.command
-            } else {
-                &form.url
-            };
-            if ui
-                .add_enabled(
-                    !form.name.trim().is_empty() && !endpoint.trim().is_empty(),
-                    primary(tr("Сохранить сервер", "Save server")),
+        let endpoint = if form.transport.is_none() {
+            &form.command
+        } else {
+            &form.url
+        };
+        let valid = !form.name.trim().is_empty() && !endpoint.trim().is_empty();
+        match form_actions(
+            ui,
+            tr("Сохранить сервер", "Save server"),
+            valid,
+            form.index.is_some(),
+            if form.transport.is_none() {
+                tr(
+                    "Укажите название и путь к программе.",
+                    "Enter a name and an executable path.",
                 )
-                .clicked()
-            {
+            } else {
+                tr(
+                    "Укажите название и URL сервера.",
+                    "Enter a name and a server URL.",
+                )
+            },
+        ) {
+            FormAction::Save => {
                 action = EditAction::Save(form.server().and_then(|server| {
                     let mut updated = servers.to_vec();
                     match form.index {
@@ -597,13 +653,10 @@ fn edit(
                     mcp::save(path, servers, updated)
                 }));
             }
-            if ui.button(tr("Отмена", "Cancel")).clicked() {
-                action = EditAction::Cancel;
-            }
-            if form.index.is_some() && ui.button(tr("Удалить…", "Delete…")).clicked() {
-                form.confirm_delete = true;
-            }
-        });
+            FormAction::Cancel => action = EditAction::Cancel,
+            FormAction::Delete => form.confirm_delete = true,
+            FormAction::None => {}
+        }
     }
     action
 }
@@ -620,13 +673,16 @@ fn plain_text_warning(ui: &mut Ui) {
 
 fn settings_pairs(ui: &mut Ui, pairs: &mut Vec<Setting>, reveal: &mut bool) {
     let mut remove = None;
+    let id = ui.id().with("mcp-pairs");
     for (index, pair) in pairs.iter_mut().enumerate() {
         ui.push_id(("mcp-pair", index), |ui| {
             ui.horizontal(|ui| {
-                let width = ui.available_width() - 2.0 * ui.spacing().item_spacing.x - CONTROL_HEIGHT;
+                let width =
+                    ui.available_width() - 2.0 * ui.spacing().item_spacing.x - CONTROL_HEIGHT;
                 let padding = TEXT_FIELD_MARGIN.sum().x;
                 ui.add(
                     text_field(&mut pair.name)
+                        .id(id.with(index))
                         .desired_width(width * 0.4 - padding)
                         .hint_text(tr("Имя", "Name")),
                 );
@@ -636,7 +692,13 @@ fn settings_pairs(ui: &mut Ui, pairs: &mut Vec<Setting>, reveal: &mut bool) {
                         .hint_text(tr("Значение", "Value"))
                         .password(!*reveal),
                 );
-                if icon(ui, Icon::Close, tr("Удалить строку", "Remove row"), CONTROL_HEIGHT).clicked()
+                if icon(
+                    ui,
+                    Icon::Close,
+                    tr("Удалить строку", "Remove row"),
+                    CONTROL_HEIGHT,
+                )
+                .clicked()
                 {
                     remove = Some(index);
                 }
@@ -648,6 +710,7 @@ fn settings_pairs(ui: &mut Ui, pairs: &mut Vec<Setting>, reveal: &mut bool) {
     }
     ui.horizontal_wrapped(|ui| {
         if ui.button(tr("Добавить строку", "Add row")).clicked() {
+            ui.memory_mut(|m| m.request_focus(id.with(pairs.len())));
             pairs.push(Setting::default());
         }
         if !pairs.is_empty() {

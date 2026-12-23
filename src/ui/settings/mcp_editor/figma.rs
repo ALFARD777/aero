@@ -40,32 +40,35 @@ impl Setup {
             }
         }
 
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(super::semibold("Figma · GitHub Copilot"));
-            if ui
-                .add_enabled(
+        let connect_button = ui.horizontal(|ui| {
+            super::section_title(ui, tr("Figma · GitHub Copilot", "Figma · GitHub Copilot"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled(
                     self.pending.is_none(),
                     egui::Button::new(tr("Подключить Figma", "Connect Figma")),
                 )
-                .clicked()
-            {
-                self.result = None;
-                let (send, receive) = mpsc::channel();
-                let ctx = ui.ctx().clone();
-                match thread::Builder::new().spawn(move || {
-                    let _ = send.send(connect());
-                    ctx.request_repaint();
-                }) {
-                    Ok(_) => self.pending = Some(receive),
-                    Err(error) => self.result = Some(Err(setup_error(error))),
-                }
-            }
+            })
+            .inner
         });
+        if connect_button.inner.clicked() {
+            self.result = None;
+            let (send, receive) = mpsc::channel();
+            let ctx = ui.ctx().clone();
+            match thread::Builder::new().spawn(move || {
+                let _ = send.send(connect());
+                ctx.request_repaint();
+            }) {
+                Ok(_) => self.pending = Some(receive),
+                Err(error) => self.result = Some(Err(setup_error(error))),
+            }
+        }
         if self.pending.is_some() {
             super::description(
                 ui,
-                tr("Настраиваем плагин Copilot…", "Setting up the Copilot plugin…"),
+                tr(
+                    "Настраиваем плагин Copilot…",
+                    "Setting up the Copilot plugin…",
+                ),
             );
         } else if let Some(result) = &self.result {
             match result {
@@ -77,9 +80,17 @@ impl Setup {
                     ),
                 ),
                 Err(error) => {
-                    ui.colored_label(super::RED, error);
+                    ui.colored_label(super::red_color(), error);
                 }
             }
+        } else {
+            super::description(
+                ui,
+                tr(
+                    "Aero установит плагин Figma и откроет окно Copilot для входа. После входа перезапустите Aero.",
+                    "Aero will install the Figma plugin and open a Copilot window for sign-in. Restart Aero after signing in.",
+                ),
+            );
         }
     }
 }

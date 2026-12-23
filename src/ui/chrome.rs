@@ -1,45 +1,127 @@
 use super::{Aero, Command};
 use crate::locale::tr;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
-};
+use lucide_icons::Icon as Lucide;
+use std::{cell::Cell, sync::Arc};
 
 use eframe::egui::{
     self, Align, Color32, Context, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, Response,
     RichText, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 
-pub const BASE: Color32 = Color32::from_rgb(22, 24, 29);
-pub const SIDE: Color32 = Color32::from_rgb(27, 30, 36);
-pub const WELL: Color32 = Color32::from_rgb(31, 35, 42);
-pub const LINE: Color32 = Color32::from_rgb(50, 56, 65);
-pub const TEXT: Color32 = Color32::from_rgb(229, 234, 238);
-pub const QUIET: Color32 = Color32::from_rgb(156, 168, 180);
-pub const RED: Color32 = Color32::from_rgb(247, 156, 153);
+use crate::model::{DEFAULT_ACCENT, Settings, Theme};
 
-pub const DEFAULT_ACCENT: [u8; 3] = [152, 228, 202];
+#[derive(Clone, Copy)]
+pub(super) struct Palette {
+    pub base: Color32,
+    pub side: Color32,
+    pub well: Color32,
+    pub line: Color32,
+    pub text: Color32,
+    pub quiet: Color32,
+    pub red: Color32,
+    pub accent: Color32,
+    light: bool,
+}
+
+thread_local! {
+    static COLORS: Cell<Palette> = Cell::new(palette(Theme::Dark, DEFAULT_ACCENT));
+}
+
+pub(super) fn palette(theme: Theme, [r, g, b]: [u8; 3]) -> Palette {
+    let tone = |dark: u32, light, black, graphite| {
+        let rgb = match theme {
+            Theme::Dark => dark,
+            Theme::Light => light,
+            Theme::Black => black,
+            Theme::Graphite => graphite,
+        };
+        let [_, r, g, b] = rgb.to_be_bytes();
+        Color32::from_rgb(r, g, b)
+    };
+    let light = theme == Theme::Light;
+    let side = tone(0x1e1e1d, 0xedece6, 0x0c0c0c, 0x181b21);
+    let well = tone(0x31312e, 0xffffff, 0x171717, 0x2a303a);
+    let text = tone(0xf2f0e9, 0x262520, 0xf4f4f4, 0xedf0f5);
+    let accent = Color32::from_rgb(r, g, b);
+    // Keep the picked RGB intact in settings, but make links and focus rings legible.
+    let surface = if light { side } else { well };
+    let target = if light { Color32::BLACK } else { text };
+    let accent = (0..=20)
+        .map(|step| accent.lerp_to_gamma(target, step as f32 / 20.0))
+        .find(|color| contrast(*color, surface) >= 4.5)
+        .unwrap_or(text);
+    Palette {
+        base: tone(0x262624, 0xfaf9f5, 0x000000, 0x20242b),
+        side,
+        well,
+        line: tone(0x474642, 0xceccc5, 0x343434, 0x424955),
+        text,
+        quiet: tone(0xb7b4ab, 0x656259, 0xbababa, 0xb6bfce),
+        red: tone(0xf79c99, 0xab2f25, 0xff9999, 0xf79c99),
+        accent,
+        light,
+    }
+}
+
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let luminance = |color| {
+        let rgb = egui::Rgba::from(color);
+        0.2126 * rgb.r() + 0.7152 * rgb.g() + 0.0722 * rgb.b()
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+pub fn base_color() -> Color32 { COLORS.get().base }
+pub fn side_color() -> Color32 { COLORS.get().side }
+pub fn well_color() -> Color32 { COLORS.get().well }
+pub fn line_color() -> Color32 { COLORS.get().line }
+pub fn text_color() -> Color32 { COLORS.get().text }
+pub fn quiet_color() -> Color32 { COLORS.get().quiet }
+pub fn red_color() -> Color32 { COLORS.get().red }
+pub fn mint() -> Color32 { COLORS.get().accent }
+
+pub(super) fn reply_font(settings: &Settings) -> FontId {
+    let family = if settings.serif {
+        FontFamily::Name("display".into())
+    } else {
+        FontFamily::Proportional
+    };
+    FontId::new(settings.reply_size.clamp(13.0, 24.0), family)
+}
+
+pub fn apply_appearance(ctx: &Context, settings: &Settings) {
+    COLORS.set(palette(settings.theme, settings.accent));
+    theme(ctx);
+    ctx.style_mut(|style| {
+        style
+            .text_styles
+            .insert(egui::TextStyle::Name("reply".into()), reply_font(settings));
+    });
+}
+
+#[cfg(windows)]
+pub(super) fn window_theme(ctx: &Context, theme: Theme) {
+    let native = if theme == Theme::Light {
+        egui::SystemTheme::Light
+    } else {
+        egui::SystemTheme::Dark
+    };
+    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(native));
+}
+
 pub const CONTROL_HEIGHT: f32 = 36.0;
 pub const PRIMARY_HEIGHT: f32 = 40.0;
 pub const TEXT_FIELD_MARGIN: Margin = Margin::symmetric(8, 8);
 const SIDEBAR_ICON_SIZE: f32 = 32.0;
 
-static ACCENT: AtomicU32 = AtomicU32::new(0x98E4CA);
-
-pub fn set_accent(rgb: [u8; 3]) {
-    ACCENT.store(
-        u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]),
-        Ordering::Relaxed,
-    );
-}
-
-pub fn mint() -> Color32 {
-    let [_, r, g, b] = ACCENT.load(Ordering::Relaxed).to_be_bytes();
-    Color32::from_rgb(r, g, b)
-}
-
 pub fn active() -> Color32 {
-    WELL.lerp_to_gamma(mint(), 0.11)
+    let colors = COLORS.get();
+    if colors.light {
+        colors.side.lerp_to_gamma(colors.accent, 0.16)
+    } else {
+        colors.well.lerp_to_gamma(colors.accent, 0.11)
+    }
 }
 
 pub fn semibold(text: impl Into<String>) -> RichText {
@@ -48,7 +130,8 @@ pub fn semibold(text: impl Into<String>) -> RichText {
 
 pub fn fonts(ctx: &Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let faces: [(&str, &'static [u8]); 4] = [
+    let faces: [(&str, &'static [u8]); 5] = [
+        ("lucide", lucide_icons::LUCIDE_FONT_BYTES),
         (
             "inter",
             include_bytes!("../../assets/fonts/Inter-Regular.ttf"),
@@ -81,7 +164,20 @@ pub fn fonts(ctx: &Context) {
         .entry(FontFamily::Monospace)
         .or_default()
         .insert(0, "jetbrains-mono".into());
+    fonts.families.insert(FontFamily::Name("lucide".into()), vec!["lucide".into()]);
     let fallback = fonts.families[&FontFamily::Proportional].clone();
+    let mut display = fallback.clone();
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("WINDIR")
+        && let Ok(bytes) = std::fs::read(std::path::PathBuf::from(root).join(r"Fonts\georgia.ttf"))
+    {
+        fonts.font_data.insert(
+            "georgia".into(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        display.insert(0, "georgia".into());
+    }
+    fonts.families.insert(FontFamily::Name("display".into()), display);
     for (family, face) in [("medium", "inter-medium"), ("semibold", "inter-semibold")] {
         let mut chain = vec![face.to_owned()];
         chain.extend(fallback.iter().cloned());
@@ -93,22 +189,26 @@ pub fn fonts(ctx: &Context) {
 }
 
 pub fn theme(ctx: &Context) {
-    ctx.set_theme(egui::Theme::Dark);
+    let light = COLORS.get().light;
+    ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
     let (mint, active) = (mint(), active());
     let mut style = (*ctx.style()).clone();
-    style.visuals = egui::Visuals::dark();
+    if !super::subagents::animations_enabled() {
+        style.animation_time = 0.0;
+    }
+    style.visuals = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
     style.visuals.override_text_color = None;
-    style.visuals.panel_fill = BASE;
-    style.visuals.window_fill = SIDE;
-    style.visuals.extreme_bg_color = BASE;
-    style.visuals.faint_bg_color = WELL;
-    style.visuals.code_bg_color = WELL;
+    style.visuals.panel_fill = base_color();
+    style.visuals.window_fill = side_color();
+    style.visuals.extreme_bg_color = base_color();
+    style.visuals.faint_bg_color = well_color();
+    style.visuals.code_bg_color = well_color();
     style.visuals.hyperlink_color = mint;
-    style.visuals.error_fg_color = RED;
+    style.visuals.error_fg_color = red_color();
     style.visuals.selection.bg_fill = mint.gamma_multiply(0.35);
     style.visuals.selection.stroke = Stroke::new(1.0_f32, mint);
     style.visuals.text_cursor.stroke = Stroke::new(1.5_f32, mint);
-    style.visuals.window_stroke = Stroke::new(1.0_f32, LINE);
+    style.visuals.window_stroke = Stroke::new(1.0_f32, line_color());
     style.visuals.window_corner_radius = 14.into();
     style.visuals.menu_corner_radius = 10.into();
     style.visuals.window_shadow = egui::Shadow {
@@ -130,10 +230,10 @@ pub fn theme(ctx: &Context) {
         &mut style.visuals.widgets.active,
         &mut style.visuals.widgets.open,
     ] {
-        widget.bg_fill = WELL;
-        widget.weak_bg_fill = WELL;
-        widget.bg_stroke = Stroke::new(1.0_f32, LINE);
-        widget.fg_stroke = Stroke::new(1.0_f32, TEXT);
+        widget.bg_fill = well_color();
+        widget.weak_bg_fill = well_color();
+        widget.bg_stroke = Stroke::new(1.0_f32, line_color());
+        widget.fg_stroke = Stroke::new(1.0_f32, text_color());
         widget.corner_radius = 8.into();
     }
     style.visuals.widgets.hovered.weak_bg_fill = active;
@@ -141,9 +241,9 @@ pub fn theme(ctx: &Context) {
     style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, mint.gamma_multiply(0.55));
     style.visuals.widgets.active.weak_bg_fill = active;
     style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, mint);
-    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, QUIET);
+    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, quiet_color());
     // Strong text (markdown bold) reads from the active widget stroke.
-    style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, if light { Color32::BLACK } else { Color32::WHITE });
     style.spacing.item_spacing = vec2(8.0, 8.0);
     style.spacing.button_padding = vec2(12.0, 8.0);
     style.spacing.interact_size.y = CONTROL_HEIGHT;
@@ -155,7 +255,8 @@ pub fn theme(ctx: &Context) {
             egui::TextStyle::Heading,
             FontId::new(20.0, FontFamily::Name("semibold".into())),
         ),
-        (egui::TextStyle::Body, FontId::proportional(14.5)),
+        (egui::TextStyle::Body, FontId::proportional(15.0)),
+        (egui::TextStyle::Name("reply".into()), FontId::new(17.5, FontFamily::Name("display".into()))),
         (
             egui::TextStyle::Button,
             FontId::new(13.5, FontFamily::Name("medium".into())),
@@ -194,13 +295,24 @@ pub(super) fn update_hover_cursor(ctx: &Context) {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Files,
+    Terminal,
+    Maximize,
+    Restore,
+    Pin,
     Connect,
     Attach,
+    AttachmentMenu,
     Aero,
     Add,
     Open,
     Search,
     Settings,
+    Back,
+    Appearance,
+    Agents,
+    Skills,
+    Reset,
     Folder,
     Archive,
     History,
@@ -261,9 +373,36 @@ fn icon_button(
     let color = if selected {
         mint()
     } else {
-        QUIET.lerp_to_gamma(TEXT, t)
+        quiet_color().lerp_to_gamma(text_color(), t)
     };
-    glyph(ui, kind, rect.center(), 15.0, color);
+    let center = rect.center();
+    let size = size.min(18.0);
+    match kind {
+        Icon::AttachmentMenu => {
+            let angle = morph_progress(ui, &response, popup_open(&response))
+                * std::f32::consts::FRAC_PI_4;
+            paint_lucide(ui.painter(), Lucide::Plus, center, size, color, angle);
+        }
+        Icon::Copy => {
+            let now = ui.input(|i| i.time);
+            let key = response.id.with("copy-feedback");
+            if response.clicked() {
+                ui.data_mut(|data| data.insert_temp(key, now + 1.2));
+            }
+            let until = ui.data(|data| data.get_temp::<f64>(key)).unwrap_or(now);
+            if until > now {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+            }
+            let t = morph_progress(ui, &response, until > now);
+            let ink = color.lerp_to_gamma(mint(), t);
+            for (icon, opacity) in [(Lucide::Copy, 1.0 - t), (Lucide::CopyCheck, t)] {
+                if opacity > 0.0 {
+                    paint_lucide(ui.painter(), icon, center, size, ink.gamma_multiply(opacity), 0.0);
+                }
+            }
+        }
+        _ => glyph(ui, kind, center, size, color),
+    }
     let response = response.on_hover_text(label);
     if ui.is_enabled() {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -276,65 +415,58 @@ pub fn glyph(ui: &Ui, kind: Icon, center: Pos2, size: f32, color: Color32) {
     paint_glyph(ui.painter(), kind, center, size, color);
 }
 
+fn morph_progress(ui: &Ui, response: &Response, active: bool) -> f32 {
+    let instant = ui.style().animation_time == 0.0
+        || (response.has_focus() && !response.hovered())
+        || ui.input(|i| i.key_pressed(egui::Key::Escape));
+    ui.ctx().animate_bool_with_time_and_easing(
+        response.id.with("icon-morph"),
+        active,
+        if instant { 0.0 } else { 0.16 },
+        egui::emath::easing::cubic_in_out,
+    )
+}
+
+pub(super) fn popup_open(response: &Response) -> bool {
+    egui::Popup::is_id_open(&response.ctx, egui::Popup::default_response_id(response))
+}
+
+pub(super) fn popup_chevron(ui: &Ui, response: &Response, center: Pos2, color: Color32, open: bool) {
+    let t = morph_progress(ui, response, open);
+    // Interpolate the three vertices of Lucide's chevron-down and chevron-up on its 24px grid.
+    let unit = 15.0 / 24.0;
+    let x = 6.0 * unit;
+    let y = 3.0 * unit * (1.0 - 2.0 * t);
+    let points = [center + vec2(-x, -y), center + vec2(0.0, y), center + vec2(x, -y)];
+    ui.painter().add(Shape::line(points.to_vec(), Stroke::new(2.0 * unit, color)));
+    for end in [points[0], points[2]] {
+        ui.painter().circle_filled(end, unit, color);
+    }
+}
+
 pub(super) fn disclosure_chevron(ui: &mut Ui, openness: f32, response: &Response) {
-    paint_chevron(
-        ui.painter(),
-        response.rect.center(),
-        12.0,
-        ui.style().interact(response).text_color(),
-        openness,
+    paint_lucide(
+        ui.painter(), Lucide::ChevronRight, response.rect.center(), 16.0,
+        ui.style().interact(response).text_color(), openness * std::f32::consts::FRAC_PI_2,
     );
 }
 
-fn paint_chevron(painter: &egui::Painter, center: Pos2, size: f32, color: Color32, openness: f32) {
-    let rotation = egui::emath::Rot2::from_angle((openness - 1.0) * std::f32::consts::FRAC_PI_2);
-    let points = [vec2(-4.5, -2.1), vec2(0.0, 2.2), vec2(4.5, -2.1)]
-        .into_iter()
-        .map(|point| center + rotation * point * (size / 16.0))
-        .collect();
-    painter.add(Shape::line(points, Stroke::new(1.35_f32, color)));
+fn paint_lucide(painter: &egui::Painter, icon: Lucide, center: Pos2, size: f32, color: Color32, angle: f32) {
+    let font = FontId::new(size, FontFamily::Name("lucide".into()));
+    let galley = painter.layout_no_wrap(char::from(icon).to_string(), font, color);
+    let origin = center - galley.rect.center().to_vec2();
+    painter.add(egui::epaint::TextShape::new(origin, galley, color)
+        .with_angle_and_anchor(angle, egui::Align2::CENTER_CENTER));
 }
 
 pub fn paint_glyph(painter: &egui::Painter, kind: Icon, center: Pos2, size: f32, color: Color32) {
     let p = |x, y| center + vec2(x, y) * (size / 16.0);
-    let pen = Stroke::new(1.35_f32, color);
-    let line = |points: &[(f32, f32)]| {
-        painter.add(Shape::line(
-            points.iter().map(|&(x, y)| p(x, y)).collect(),
-            pen,
-        ));
-    };
-    match kind {
-        Icon::Connect => {
-            line(&[
-                (-3.5, -6.0),
-                (-3.5, -2.2),
-                (-5.5, -2.2),
-                (-5.5, 0.8),
-                (-2.2, 4.0),
-                (2.2, 4.0),
-                (5.5, 0.8),
-                (5.5, -2.2),
-                (3.5, -2.2),
-                (3.5, -6.0),
-            ]);
-            line(&[(-3.5, -2.2), (3.5, -2.2)]);
-            line(&[(0.0, 4.0), (0.0, 7.1)]);
-        }
-        Icon::Attach => {
-            line(&[
-                (-3.7, 0.6),
-                (2.1, -5.2),
-                (5.1, -5.2),
-                (6.5, -3.5),
-                (6.2, -1.3),
-                (-0.6, 5.5),
-                (-3.4, 5.7),
-                (-5.7, 3.7),
-                (-5.8, 1.6),
-                (0.1, -4.3),
-            ]);
-        }
+    let icon = match kind {
+        Icon::Files => Lucide::Files,
+        Icon::Terminal => Lucide::Terminal,
+        Icon::Maximize => Lucide::Square,
+        Icon::Restore => Lucide::PanelsTopLeft,
+        Icon::Pin => Lucide::Pin,
         Icon::Aero => {
             painter.add(Shape::convex_polygon(
                 vec![p(-7.7, 5.2), p(-0.7, -6.5), p(3.2, -6.5), p(-3.6, 5.2)],
@@ -346,154 +478,48 @@ pub fn paint_glyph(painter: &egui::Painter, kind: Icon, center: Pos2, size: f32,
                 color.gamma_multiply(0.65),
                 Stroke::NONE,
             ));
+            return;
         }
-        Icon::Add => {
-            line(&[(-5.0, 0.0), (5.0, 0.0)]);
-            line(&[(0.0, -5.0), (0.0, 5.0)]);
-        }
-        Icon::Open | Icon::Folder => {
-            line(&[
-                (-7.0, 5.5),
-                (-7.0, -4.7),
-                (-2.0, -4.7),
-                (0.0, -2.5),
-                (7.0, -2.5),
-                (7.0, 5.5),
-                (-7.0, 5.5),
-            ]);
-            if matches!(kind, Icon::Open) {
-                line(&[(-7.0, 5.5), (-4.0, 0.5), (8.0, 0.5), (7.0, 5.5)]);
-            }
-        }
-        Icon::Search => {
-            painter.circle_stroke(p(-1.7, -1.7), size * 0.26, pen);
-            line(&[(1.5, 1.5), (6.0, 6.0)]);
-        }
-        Icon::Archive => {
-            painter.rect_stroke(
-                Rect::from_min_max(p(-7.0, -6.0), p(7.0, -2.0)),
-                1,
-                pen,
-                egui::StrokeKind::Inside,
-            );
-            line(&[(-5.5, -2.0), (-5.5, 6.0), (5.5, 6.0), (5.5, -2.0)]);
-            line(&[(-2.0, 1.0), (2.0, 1.0)]);
-        }
-        Icon::History => {
-            painter.circle_stroke(center, size * 0.4, pen);
-            line(&[(0.0, -3.4), (0.0, 0.0), (2.7, 1.7)]);
-        }
-        Icon::Settings => {
-            for (y, x) in [(-5.0, -2.6), (0.0, 2.5), (5.0, -0.6)] {
-                line(&[(-6.5, y), (6.5, y)]);
-                painter.circle_filled(p(x, y), 2.05, color);
-            }
-        }
-        Icon::Down => paint_chevron(painter, center, size, color, 1.0),
-        Icon::Right => paint_chevron(painter, center, size, color, 0.0),
-        Icon::Branches => {
-            line(&[(-5.0, -4.0), (-5.0, 4.5), (1.0, 4.5)]);
-            line(&[(-5.0, 0.0), (1.0, -0.5)]);
-            for (x, y) in [(-5.0, -5.5), (3.4, -0.5), (3.4, 4.5)] {
-                painter.circle_stroke(p(x, y), size * 0.11, pen);
-            }
-        }
-        Icon::Refresh => {
-            line(&[
-                (5.5, -2.0),
-                (3.4, -5.2),
-                (0.0, -6.2),
-                (-4.2, -4.5),
-                (-6.1, -0.5),
-                (-4.8, 3.8),
-                (-1.0, 6.0),
-                (3.3, 5.2),
-                (5.7, 2.6),
-            ]);
-            line(&[(5.5, -6.3), (5.5, -2.0), (1.2, -2.0)]);
-        }
-        Icon::Sidebar => {
-            painter.rect_stroke(
-                Rect::from_min_max(p(-6.8, -5.2), p(6.8, 5.2)),
-                2,
-                pen,
-                egui::StrokeKind::Inside,
-            );
-            line(&[(-2.0, -5.0), (-2.0, 5.0)]);
-        }
-        Icon::Close => {
-            line(&[(-4.0, -4.0), (4.0, 4.0)]);
-            line(&[(4.0, -4.0), (-4.0, 4.0)]);
-        }
-        Icon::Edit => {
-            line(&[
-                (-5.0, 5.0),
-                (-4.0, 1.0),
-                (2.8, -5.8),
-                (5.8, -2.8),
-                (-1.0, 4.0),
-                (-5.0, 5.0),
-            ]);
-            line(&[(1.0, -4.0), (4.0, -1.0)]);
-        }
-        Icon::Send => {
-            line(&[(0.0, 5.5), (0.0, -5.5)]);
-            line(&[(-4.8, -0.5), (0.0, -5.5), (4.8, -0.5)]);
-        }
-        Icon::Stop => {
-            painter.rect_filled(Rect::from_min_max(p(-4.5, -4.5), p(4.5, 4.5)), 1, color);
-        }
-        Icon::Flame => {
-            painter.add(Shape::closed_line(
-                [
-                    (0.2, -7.0),
-                    (3.4, -3.4),
-                    (5.0, -0.5),
-                    (5.4, 2.0),
-                    (4.7, 4.3),
-                    (2.8, 6.1),
-                    (0.0, 6.8),
-                    (-2.8, 6.1),
-                    (-4.7, 4.3),
-                    (-5.4, 2.0),
-                    (-4.8, -0.5),
-                    (-3.4, -2.7),
-                    (-2.2, -0.4),
-                    (-0.6, -2.3),
-                    (0.1, -4.6),
-                ]
-                .into_iter()
-                .map(|(x, y)| p(x, y))
-                .collect(),
-                pen,
-            ));
-        }
-        Icon::Copy => {
-            painter.rect_stroke(
-                Rect::from_min_max(p(-2.4, -2.4), p(5.6, 5.6)),
-                1,
-                pen,
-                egui::StrokeKind::Inside,
-            );
-            line(&[(-0.8, -5.6), (-5.6, -5.6), (-5.6, 0.8)]);
-        }
-        Icon::Check => {
-            line(&[(-5.0, 0.0), (-1.6, 3.5), (5.0, -3.5)]);
-        }
-        Icon::Activity => {
-            line(&[
-                (-6.0, 0.0),
-                (-3.5, 0.0),
-                (-1.0, -4.5),
-                (1.0, 4.5),
-                (3.5, 0.0),
-                (6.0, 0.0),
-            ]);
-        }
-        Icon::Minus => {
-            line(&[(-4.5, 0.0), (4.5, 0.0)]);
-        }
-    }
+        Icon::Connect => Lucide::Plug,
+        Icon::Attach => Lucide::Paperclip,
+        Icon::Add | Icon::AttachmentMenu => Lucide::Plus,
+        Icon::Open => Lucide::FolderOpen,
+        Icon::Search => Lucide::Search,
+        Icon::Settings => Lucide::Settings,
+        Icon::Back => Lucide::ArrowLeft,
+        Icon::Appearance => Lucide::Palette,
+        Icon::Agents => Lucide::Bot,
+        Icon::Skills => Lucide::BookOpen,
+        Icon::Reset => Lucide::RotateCcw,
+        Icon::Folder => Lucide::Folder,
+        Icon::Archive => Lucide::Archive,
+        Icon::History => Lucide::History,
+        Icon::Down => Lucide::ChevronDown,
+        Icon::Right => Lucide::ChevronRight,
+        Icon::Sidebar => Lucide::PanelLeft,
+        Icon::Branches => Lucide::GitBranch,
+        Icon::Refresh => Lucide::RotateCw,
+        Icon::Close => Lucide::X,
+        Icon::Edit => Lucide::Pencil,
+        Icon::Send => Lucide::ArrowUp,
+        Icon::Stop => Lucide::Square,
+        Icon::Flame => Lucide::Flame,
+        Icon::Copy => Lucide::Copy,
+        Icon::Check => Lucide::Check,
+        Icon::Activity => Lucide::Activity,
+        Icon::Minus => Lucide::Minus,
+    };
+    paint_lucide(painter, icon, center, size, color, 0.0);
+}
+
+pub(super) fn navigation_row(
+    ui: &mut Ui,
+    name: &str,
+    kind: Option<Icon>,
+    selected: bool,
+    width: f32,
+) -> Response {
+    row(ui, name, kind, selected, 0.0, width, RowIndicators::default())
 }
 
 fn row(
@@ -525,6 +551,9 @@ fn row(
             label,
         )
     });
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
     let lit = response.hovered() || response.has_focus();
     let t = ui.ctx().animate_bool_responsive(response.id, lit);
     if selected {
@@ -547,15 +576,15 @@ fn row(
             ui,
             kind,
             pos2(rect.left() + inset + 15.0, rect.center().y),
-            13.0,
-            if selected { mint() } else { QUIET },
+            16.0,
+            if selected { mint() } else { quiet_color() },
         );
         text_left = rect.left() + inset + 30.0;
     }
     let color = if selected {
-        TEXT
+        text_color()
     } else {
-        QUIET.lerp_to_gamma(TEXT, t)
+        quiet_color().lerp_to_gamma(text_color(), t)
     };
     let family = if selected {
         FontFamily::Name("medium".into())
@@ -569,9 +598,11 @@ fn row(
         (rect.right() - text_left - reserved).max(1.0),
         FontId::new(13.5, family),
     );
+    let elided = text.elided;
     let top = rect.center().y - text.size().y / 2.0;
-    ui.painter().galley(pos2(text_left, top), text, QUIET);
+    ui.painter().galley(pos2(text_left, top), text, quiet_color());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let response = if elided { response.on_hover_text(name) } else { response };
     if let Some(status) = status {
         status.paint(ui, pos2(rect.right() - 12.0, rect.center().y));
         response.on_hover_text(status.label())
@@ -615,19 +646,10 @@ impl RowStatus {
             Self::Working => egui::Spinner::new()
                 .color(mint())
                 .paint_at(ui, Rect::from_center_size(center, Vec2::splat(13.0))),
-            Self::Waiting => {
-                let amber = Color32::from_rgb(236, 188, 110);
-                ui.painter().line_segment(
-                    [center + vec2(0.0, -4.5), center + vec2(0.0, 0.5)],
-                    Stroke::new(1.7_f32, amber),
-                );
-                ui.painter()
-                    .circle_filled(center + vec2(0.0, 3.5), 1.0, amber);
-            }
-            Self::Error => {
-                ui.painter()
-                    .circle_stroke(center, 3.2, Stroke::new(1.4_f32, RED));
-            }
+            Self::Waiting => paint_lucide(
+                ui.painter(), Lucide::CircleAlert, center, 15.0, Color32::from_rgb(236, 188, 110), 0.0,
+            ),
+            Self::Error => paint_lucide(ui.painter(), Lucide::CircleX, center, 15.0, red_color(), 0.0),
             Self::Unread => {
                 ui.painter().circle_filled(center, 3.2, mint());
             }
@@ -642,55 +664,94 @@ pub fn wide_button(ui: &mut Ui, kind: Icon, label: &str, hint: &str) -> Response
     let t = ui
         .ctx()
         .animate_bool_responsive(response.id, response.hovered() || response.has_focus());
-    ui.painter()
-        .rect_filled(rect, 9, WELL.lerp_to_gamma(active(), t));
-    ui.painter().rect_stroke(
-        rect,
-        9,
-        Stroke::new(1.0_f32, LINE.lerp_to_gamma(mint(), t * 0.7)),
-        egui::StrokeKind::Inside,
-    );
-    glyph(
-        ui,
-        kind,
-        pos2(rect.left() + 18.0, rect.center().y),
-        14.0,
-        mint(),
-    );
-    let galley = egui::WidgetText::from(RichText::new(label).color(TEXT)).into_galley(
+    ui.painter().rect_filled(rect, 9, side_color().lerp_to_gamma(active(), t));
+    let center = pos2(rect.left() + 16.0, rect.center().y);
+    if matches!(kind, Icon::Add) {
+        ui.painter().circle_filled(center, 10.0, mint());
+        glyph(ui, kind, center, 13.0, side_color());
+    } else {
+        glyph(ui, kind, center, 17.0, text_color());
+    }
+    let galley = egui::WidgetText::from(RichText::new(label).color(text_color())).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
         (rect.width() - 100.0).max(1.0),
         FontId::new(13.5, FontFamily::Name("medium".into())),
     );
     ui.painter().galley(
-        pos2(rect.left() + 34.0, rect.center().y - galley.size().y / 2.0),
+        pos2(rect.left() + 36.0, rect.center().y - galley.size().y / 2.0),
         galley,
-        TEXT,
+        text_color(),
     );
     let hint = ui
         .painter()
-        .layout_no_wrap(hint.into(), FontId::proportional(11.5), QUIET);
+        .layout_no_wrap(hint.into(), FontId::proportional(11.5), quiet_color());
     ui.painter().galley(
         pos2(
             rect.right() - 12.0 - hint.size().x,
             rect.center().y - hint.size().y / 2.0,
         ),
         hint,
-        QUIET,
+        quiet_color(),
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 impl Aero {
     pub(super) fn layout(&mut self, ctx: &Context) {
-        if self.sidebar {
-            egui::SidePanel::left("projects")
-                .default_width(252.0)
+        let expanded = egui::SidePanel::left("projects")
+                .default_width(268.0)
                 .width_range(192.0..=350.0)
-                .frame(Frame::new().fill(SIDE).inner_margin(Margin::same(12)))
-                .show(ctx, |ui| self.navigation(ui));
-        }
+                .show_separator_line(false)
+                .frame(Frame::new().fill(side_color()).inner_margin(Margin::same(12)));
+        let compact = egui::SidePanel::left("compact-navigation")
+                .exact_width(54.0)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(side_color()).inner_margin(Margin::symmetric(9, 12)));
+        egui::SidePanel::show_animated_between(ctx, self.sidebar, compact, expanded, |ui, progress| {
+            if progress > 0.0 {
+                if progress < 1.0 {
+                    ui.disable();
+                    ui.set_opacity(progress);
+                    ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                }
+                self.navigation(ui);
+            } else {
+                    if icon(ui, Icon::Sidebar, tr("Развернуть (Ctrl+B)", "Expand (Ctrl+B)"), CONTROL_HEIGHT).clicked() {
+                        self.sidebar = true;
+                    }
+                    ui.add_space(10.0);
+                    if icon(ui, Icon::Add, tr("Новый чат (Ctrl+N)", "New chat (Ctrl+N)"), CONTROL_HEIGHT).clicked() {
+                        self.apply(self.new_chat_command());
+                    }
+                    if icon(ui, Icon::Search, tr("Поиск (Ctrl+F)", "Search (Ctrl+F)"), CONTROL_HEIGHT).clicked() {
+                        self.sidebar = true;
+                        self.search_open = true;
+                        self.search_focus = true;
+                    }
+                    if icon(ui, Icon::Open, tr("Открыть проект", "Open project"), CONTROL_HEIGHT).clicked() {
+                        self.apply(Command::Open);
+                    }
+                    if icon(ui, Icon::History, tr("История", "History"), CONTROL_HEIGHT).clicked() {
+                        self.sidebar = true;
+                        self.history_open = true;
+                    }
+                    ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                        if icon(ui, Icon::Settings, tr("Настройки (Ctrl+,)", "Settings (Ctrl+,)"), CONTROL_HEIGHT).clicked() {
+                            self.apply(Command::Settings);
+                        }
+                        if icon_toggle(ui, Icon::Branches, tr("Изменения Git", "Git changes"), CONTROL_HEIGHT, self.git_view.open).clicked() {
+                            self.toggle_git(ctx);
+                        }
+                    });
+            }
+        });
+        let project = self.state.projects.iter().find(|p| Some(p.id) == self.state.active_project);
+        let folder = project.map(|p| p.path.as_path());
+        self.files.workspace(folder);
+        self.terminal.panel(ctx, folder);
+        self.files.panel(ctx);
         if self.git_view.open {
             let folder = self.state.projects.iter().find_map(|project| {
                 (Some(project.id) == self.state.active_project).then_some(project.path.as_path())
@@ -700,13 +761,19 @@ impl Aero {
         }
         self.subagent_panel(ctx);
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BASE))
-            .show(ctx, |ui| self.conversation(ui));
+            .frame(Frame::new().fill(side_color()).inner_margin(Margin { left: 0, right: 8, top: 8, bottom: 8 }))
+            .show(ctx, |ui| {
+                Frame::new().fill(base_color()).corner_radius(16).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    self.conversation(ui);
+                });
+            });
     }
 
     pub(super) fn toggle_git(&mut self, ctx: &Context) {
         self.git_view.open = !self.git_view.open;
         if self.git_view.open {
+            self.files.open = false;
             self.git_view.refresh();
         }
         ctx.request_repaint();
@@ -720,7 +787,7 @@ impl Aero {
             |ui| {
                 let (mark, _) = ui.allocate_exact_size(vec2(23.0, 28.0), Sense::hover());
                 glyph(ui, Icon::Aero, mark.center(), 19.0, mint());
-                ui.label(semibold("Aero").size(18.0).color(TEXT));
+                ui.label(RichText::new("Aero").family(FontFamily::Name("display".into())).size(24.0).color(text_color()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let folder = icon(
@@ -736,11 +803,11 @@ impl Aero {
                             ui.close();
                         }
                         ui.separator();
-                        ui.label(semibold(tr("Недавние проекты", "Recent projects")).color(QUIET));
+                        ui.label(semibold(tr("Недавние проекты", "Recent projects")).color(quiet_color()));
                         if self.state.closed_projects.is_empty() {
                             ui.label(
                                 RichText::new(tr("Нет закрытых проектов", "No closed projects"))
-                                    .color(QUIET),
+                                    .color(quiet_color()),
                             );
                         } else {
                             egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
@@ -759,20 +826,19 @@ impl Aero {
                     });
                     if icon(
                         ui,
-                        Icon::Search,
-                        tr("Поиск по истории", "Search history"),
+                        Icon::Sidebar,
+                        tr("Свернуть (Ctrl+B)", "Collapse (Ctrl+B)"),
                         SIDEBAR_ICON_SIZE,
                     )
                     .clicked()
                     {
-                        self.search_open = !self.search_open;
-                        self.search_focus = self.search_open;
-                        self.search.clear();
+                        self.sidebar = false;
                     }
                 });
             },
         );
-        ui.add_space(12.0);
+        ui.add_space(6.0);
+        ui.spacing_mut().item_spacing.y = 3.0;
         if wide_button(ui, Icon::Add, tr("Новый чат", "New chat"), "Ctrl N").clicked() {
             command = Some(self.new_chat_command());
         }
@@ -794,34 +860,59 @@ impl Aero {
         {
             command = Some(Command::NewStandalone);
         }
-        ui.add_space(16.0);
         if self.search_open {
-            let response = ui.add(
-                text_field(&mut self.search)
-                    .hint_text(tr("Поиск по истории", "Search history"))
-                    .desired_width(f32::INFINITY),
-            );
+            let (response, close) = ui.horizontal(|ui| {
+                let response = ui.add_sized(
+                    [(ui.available_width() - CONTROL_HEIGHT - ui.spacing().item_spacing.x).max(40.0), CONTROL_HEIGHT],
+                    text_field(&mut self.search).hint_text(tr("Чаты, сообщения, файлы", "Chats, messages, files")),
+                );
+                let close = icon(ui, Icon::Close, tr("Закрыть поиск", "Close search"), CONTROL_HEIGHT);
+                (response, close.clicked())
+            }).inner;
             if std::mem::take(&mut self.search_focus) {
                 response.request_focus();
             }
-            if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            if response.changed() {
+                self.desktop.history_matches.clear();
+            }
+            if close || (!self.desktop.palette && !self.desktop.find
+                && ui.input(|input| input.key_pressed(egui::Key::Escape))) {
                 self.search_open = false;
                 self.search.clear();
+                self.desktop.history_matches.clear();
             }
-            ui.add_space(6.0);
+        } else if wide_button(ui, Icon::Search, tr("Поиск", "Search"), "Ctrl F").clicked() {
+            self.search_open = true;
+            self.search_focus = true;
         }
-
+        if wide_button(ui, Icon::Folder, tr("Открыть папку", "Open folder"), "Ctrl O").clicked() {
+            command = Some(Command::Open);
+        }
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+            for (history, label) in [(false, tr("Чаты", "Chats")), (true, tr("История", "History"))] {
+                let selected = self.history_open == history;
+                let tab = egui::Button::new(semibold(label).size(13.0).color(if selected { text_color() } else { quiet_color() }))
+                    .stroke(Stroke::NONE)
+                    .fill(if selected { well_color() } else { side_color() });
+                if ui.add_sized([width, 32.0], tab).clicked() {
+                    self.history_open = history;
+                }
+            }
+        });
+        ui.add_space(5.0);
         let history = self.history_open;
-        if history {
-            ui.label(semibold(tr("История чатов", "Chat history")).size(14.0));
-        }
         let separator_height = 6.0;
         let footer_gap = 2.0;
         let footer_height =
             CONTROL_HEIGHT + separator_height + footer_gap + 2.0 * ui.spacing().item_spacing.y;
         let height = (ui.available_height() - footer_height).max(20.0);
         let search = self.search.trim().to_lowercase();
-        let mut found = !history && search.is_empty();
+        let offset = if history {
+            time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC)
+        } else { time::UtcOffset::UTC };
+        let mut found = false;
         egui::ScrollArea::vertical().id_salt(("project-list", history)).max_height(height).show(ui, |ui| {
             ui.set_min_height(height);
             ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
@@ -829,23 +920,31 @@ impl Aero {
                 let standalone = self.state.is_standalone(project.id);
                 let name = self.state.group_name(project);
                 let project_matches = search.is_empty() || name.to_lowercase().contains(&search);
-                let chats = project.chats.iter().filter(|chat| {
-                    (history || !chat.archived) && (project_matches || chat.display_title().to_lowercase().contains(&search) || chat.items.iter().any(|item| {
-                        matches!(item, crate::model::Item::Text { role: crate::model::Role::User | crate::model::Role::Agent, text, files } if text.to_lowercase().contains(&search) || files.iter().any(|file| file.name().to_lowercase().contains(&search)))
-                    }))
+                let mut chats = project.chats.iter().filter(|chat| {
+                    (history || !chat.archived) && (project_matches ||
+                        *self.desktop.history_matches.entry(chat.id).or_insert_with(|| {
+                            chat.display_title().to_lowercase().contains(&search) || chat.items.iter().any(|item| {
+                                matches!(item, crate::model::Item::Text { role: crate::model::Role::User | crate::model::Role::Agent, text, files } if text.to_lowercase().contains(&search) || files.iter().any(|file| file.name().to_lowercase().contains(&search)))
+                            })
+                        }))
                 }).collect::<Vec<_>>();
+                if history {
+                    chats.sort_by_key(|chat| std::cmp::Reverse(chat.updated));
+                } else {
+                    chats.sort_by_key(|chat| !chat.pinned);
+                }
                 if chats.is_empty() && (standalone || history || !project_matches) {
                     continue;
                 }
                 found = true;
                 ui.push_id(project.id, |ui| {
                     if history {
-                        ui.add(egui::Label::new(semibold(&name).small().color(QUIET)).truncate());
+                        ui.add(egui::Label::new(semibold(&name).small().color(quiet_color())).truncate());
                     } else {
                         let hovered = ui.rect_contains_pointer(Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), CONTROL_HEIGHT)));
                         ui.horizontal(|ui| {
                             let width = (ui.available_width() - SIDEBAR_ICON_SIZE - ui.spacing().item_spacing.x).max(40.0);
-                            let kind = if project.collapsed && search.is_empty() { Icon::Right } else { Icon::Down };
+                            let kind = if project.collapsed && search.is_empty() { Icon::Right } else if standalone { Icon::Down } else { Icon::Folder };
                             let response = row(ui, &name, Some(kind), false, 0.0, width, RowIndicators::default());
                             if response.clicked() {
                                 command = Some(Command::Toggle(project.id));
@@ -873,7 +972,7 @@ impl Aero {
                                     }
                                 });
                             }
-                            if hovered {
+                            if hovered || self.state.active_project == Some(project.id) {
                                 if icon(ui, Icon::Add, tr("Новый чат", "New chat"), SIDEBAR_ICON_SIZE).clicked() {
                                     command = Some(Command::New(project.id));
                                 }
@@ -888,10 +987,20 @@ impl Aero {
                                 ui.add_space(12.0);
                                 ui.add(egui::Label::new(RichText::new(
                                     tr("Нет активных чатов", "No active chats"),
-                                ).small().color(QUIET)).truncate());
+                                ).small().color(quiet_color())).truncate());
                             });
                         }
+                        let mut previous_date = None;
                         for chat in chats {
+                            if history {
+                                let day = (chat.updated > 0).then(|| time::OffsetDateTime::from_unix_timestamp(chat.updated).ok())
+                                    .flatten().map(|date| date.to_offset(offset).date());
+                                if previous_date != Some(day) {
+                                    let label = day.map_or_else(|| tr("Без даты", "Undated").to_owned(), |d| d.to_string());
+                                    ui.label(RichText::new(label).small().color(quiet_color()));
+                                    previous_date = Some(day);
+                                }
+                            }
                             ui.push_id(chat.id, |ui| {
                                 let runtime = self.runtime.get(&chat.id);
                                 let can_archive = !chat.archived && !runtime.is_some_and(super::Runtime::blocks_archive);
@@ -907,9 +1016,13 @@ impl Aero {
                                 let response = ui.horizontal(|ui| {
                                     let width = ui.available_width();
                                     let hovered = ui.rect_contains_pointer(Rect::from_min_size(ui.cursor().min, vec2(width, CONTROL_HEIGHT)));
+                                    let selected = self.state.selected == Some(chat.id);
+                                    if selected && can_archive {
+                                        ui.painter().rect_filled(Rect::from_min_size(ui.cursor().min, vec2(width, CONTROL_HEIGHT)), 8, active());
+                                    }
                                     let response = row(
-                                        ui, chat.display_title(), chat.archived.then_some(Icon::Archive),
-                                        self.state.selected == Some(chat.id), 12.0,
+                                        ui, chat.display_title(), if chat.archived { Some(Icon::Archive) } else { chat.pinned.then_some(Icon::Pin) },
+                                        selected, 14.0,
                                         if can_archive { width - SIDEBAR_ICON_SIZE - ui.spacing().item_spacing.x } else { width }, indicators,
                                     );
                                     let archive_focused = ui.memory(|mem| mem.has_focus(ui.next_auto_id()));
@@ -938,6 +1051,10 @@ impl Aero {
                                     command = Some(Command::Archive(project.id, chat.id));
                                 }
                                 response.context_menu(|ui| {
+                                    if ui.button(if chat.pinned { tr("Открепить", "Unpin") } else { tr("Закрепить", "Pin") }).clicked() {
+                                        command = Some(Command::Pin(chat.id));
+                                        ui.close();
+                                    }
                                     if ui.add_enabled(
                                         chat.has_context(),
                                         egui::Button::new(tr("Копировать контекст", "Copy context")),
@@ -973,27 +1090,28 @@ impl Aero {
                 ui.add_space(6.0);
             }
             if !found {
-                let message = if search.is_empty() {
+                let message = if !history && search.is_empty() {
+                    tr("Здесь появятся ваши чаты", "Your chats will appear here")
+                } else if search.is_empty() {
                     tr("История пока пуста", "No chats in history yet")
                 } else {
                     tr("Ничего не найдено", "No matches")
                 };
-                ui.label(RichText::new(message).small().color(QUIET));
+                ui.label(RichText::new(message).small().color(quiet_color()));
             }
         });
         ui.add(egui::Separator::default().spacing(separator_height));
         ui.add_space(footer_gap);
         ui.horizontal(|ui| {
-            let width = ui.available_width() - 2.0 * (ui.spacing().item_spacing.x + CONTROL_HEIGHT);
-            if row(
+            let width = ui.available_width() - ui.spacing().item_spacing.x - CONTROL_HEIGHT;
+            if navigation_row(
                 ui,
                 tr("Настройки", "Settings"),
                 Some(Icon::Settings),
                 false,
-                0.0,
                 width,
-                RowIndicators::default(),
             )
+            .on_hover_text(tr("Настройки (Ctrl+,)", "Settings (Ctrl+,)"))
             .clicked()
             {
                 command = Some(Command::Settings);
@@ -1009,20 +1127,6 @@ impl Aero {
             {
                 self.toggle_git(ui.ctx());
             }
-            if row(
-                ui,
-                "",
-                Some(Icon::History),
-                history,
-                1.0,
-                CONTROL_HEIGHT,
-                RowIndicators::default(),
-            )
-            .on_hover_text(tr("История (Ctrl+G)", "History (Ctrl+G)"))
-            .clicked()
-            {
-                self.history_open = !history;
-            }
         });
         if let Some(command) = command {
             self.apply(command);
@@ -1035,6 +1139,18 @@ mod tests {
     use super::*;
     use crate::model::{Chat, Project, State, presets};
     use uuid::Uuid;
+
+    #[test]
+    fn custom_accents_remain_readable_on_each_theme() {
+        for theme in [Theme::Dark, Theme::Light, Theme::Black, Theme::Graphite] {
+            for rgb in [DEFAULT_ACCENT, [0; 3], [255; 3], [32, 36, 43], [250, 249, 245]] {
+                let colors = palette(theme, rgb);
+                for surface in [colors.base, colors.side, colors.well] {
+                    assert!(contrast(colors.accent, surface) >= 4.5);
+                }
+            }
+        }
+    }
 
     #[test]
     fn dark_button_style_survives_system_theme_changes() {
@@ -1050,7 +1166,7 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         assert!(ui.visuals().dark_mode);
-                        assert_eq!(ui.visuals().widgets.inactive.weak_bg_fill, WELL);
+                        assert_eq!(ui.visuals().widgets.inactive.weak_bg_fill, well_color());
                     });
                 },
             );
@@ -1078,8 +1194,33 @@ mod tests {
     }
 
     #[test]
+    fn icon_morph_reverses_in_flight_and_respects_reduced_motion() {
+        let ctx = Context::default();
+        let frame = |time, active| {
+            let mut progress = 0.0;
+            let input = egui::RawInput { time: Some(time), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (_, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                    progress = morph_progress(ui, &response, active);
+                });
+            });
+            progress
+        };
+        assert_eq!(frame(0.0, false), 0.0);
+        frame(0.02, true);
+        let opening = frame(0.04, true);
+        let reversing = frame(0.05, false);
+        assert!(reversing > 0.0 && reversing < opening && opening < 1.0);
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        assert_eq!(frame(0.06, true), 1.0);
+        assert_eq!(frame(0.07, false), 0.0);
+    }
+
+    #[test]
     fn narrow_chat_row_shows_only_the_highest_priority_status() {
         let ctx = Context::default();
+        fonts(&ctx);
         let title = "A long chat title that should not overlap the status indicator";
         for (activity, unread) in [
             (Some(RowStatus::Working), true),
@@ -1119,13 +1260,14 @@ mod tests {
                         assert!(matches!(activity, Some(RowStatus::Working)));
                         activity_visible |= path.points.iter().all(|p| p.x > rect.right() - 20.0);
                     }
-                    Shape::LineSegment { points, .. } => {
-                        assert!(matches!(activity, Some(RowStatus::Waiting)));
-                        activity_visible |= points.iter().all(|p| p.x > rect.right() - 20.0);
-                    }
-                    Shape::Circle(circle) if circle.stroke.color == RED => {
-                        assert!(matches!(activity, Some(RowStatus::Error)));
-                        activity_visible |= circle.center.x > rect.right() - 20.0;
+                    Shape::Text(text) if text.galley.text().chars().count() == 1 => {
+                        let expected = match activity {
+                            Some(RowStatus::Waiting) => Lucide::CircleAlert,
+                            Some(RowStatus::Error) => Lucide::CircleX,
+                            _ => panic!("unexpected activity icon"),
+                        };
+                        assert_eq!(text.galley.text(), char::from(expected).to_string());
+                        activity_visible = text.pos.x + text.galley.size().x / 2.0 > rect.right() - 20.0;
                     }
                     Shape::Text(text) => title_right = Some(text.pos.x + text.galley.size().x),
                     _ => {}
@@ -1394,17 +1536,6 @@ mod tests {
     }
 }
 
-pub fn accent(ui: &mut Ui, text: &str) -> Response {
-    ui.add(
-        egui::Button::new(semibold(text).color(BASE))
-            .fill(mint())
-            .stroke(Stroke::NONE)
-            .min_size(vec2(0.0, PRIMARY_HEIGHT))
-            .corner_radius(9),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
 pub fn send_button(ui: &mut Ui, running: bool, enabled: bool, label: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(
         Vec2::splat(PRIMARY_HEIGHT),
@@ -1416,21 +1547,21 @@ pub fn send_button(ui: &mut Ui, running: bool, enabled: bool, label: &str) -> Re
     );
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
     let background = if enabled {
-        let resting = if running { RED } else { mint() };
+        let resting = if running { red_color() } else { mint() };
         if response.hovered() {
-            resting.lerp_to_gamma(TEXT, 0.35)
+            resting.lerp_to_gamma(text_color(), 0.35)
         } else {
             resting
         }
     } else {
-        LINE
+        line_color()
     };
-    ui.painter().rect_filled(rect, 9, background);
+    ui.painter().rect_filled(rect.shrink(2.0), 12, background);
     if enabled && response.has_focus() {
         ui.painter().rect_stroke(
-            rect.shrink(2.0),
-            7,
-            Stroke::new(1.0_f32, BASE),
+            rect.shrink(4.0),
+            10,
+            Stroke::new(1.0_f32, base_color()),
             egui::StrokeKind::Inside,
         );
     }
@@ -1439,7 +1570,7 @@ pub fn send_button(ui: &mut Ui, running: bool, enabled: bool, label: &str) -> Re
         if running { Icon::Stop } else { Icon::Send },
         rect.center(),
         17.0,
-        if enabled { BASE } else { QUIET },
+        if enabled { base_color() } else { quiet_color() },
     );
     let response = response.on_hover_text(label);
     if enabled {
@@ -1452,10 +1583,10 @@ pub fn send_button(ui: &mut Ui, running: bool, enabled: bool, label: &str) -> Re
 pub fn status_mark(ui: &mut Ui, status: &str) {
     let (kind, color, label) = match status {
         "completed" => (Icon::Check, mint(), tr("Выполнено", "Completed")),
-        "failed" => (Icon::Close, RED, tr("Ошибка", "Failed")),
+        "failed" => (Icon::Close, red_color(), tr("Ошибка", "Failed")),
         "in_progress" => (Icon::Activity, mint(), tr("Выполняется", "In progress")),
-        "cancelled" => (Icon::Minus, QUIET, tr("Отменено", "Cancelled")),
-        _ => (Icon::History, QUIET, tr("В ожидании", "Pending")),
+        "cancelled" => (Icon::Minus, quiet_color(), tr("Отменено", "Cancelled")),
+        _ => (Icon::History, quiet_color(), tr("В ожидании", "Pending")),
     };
     let height = ui.text_style_height(&egui::TextStyle::Body).max(14.0);
     let (rect, response) = ui.allocate_exact_size(vec2(14.0, height), Sense::hover());

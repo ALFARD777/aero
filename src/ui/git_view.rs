@@ -1,6 +1,6 @@
-use super::chrome::{BASE, Icon, QUIET, RED, SIDE, TEXT, WELL, glyph, icon, semibold};
+use super::chrome::{base_color, Icon, quiet_color, red_color, side_color, text_color, well_color, glyph, icon, semibold};
 use crate::{
-    git::{self, Change, ChangeKey, Group, Repository},
+    git::{self, Change, ChangeKey, Group, Repository, Review},
     locale::tr,
 };
 use eframe::egui::{
@@ -33,6 +33,9 @@ struct Job {
 
 #[derive(Default)]
 pub(super) struct GitView {
+    confirmation: Option<(ChangeKey, String)>,
+    reviewing: Option<Receiver<Result<(), String>>>,
+    notice: Option<Result<(), String>>,
     pub open: bool,
     folder: Option<PathBuf>,
     selection: Option<ChangeKey>,
@@ -48,8 +51,22 @@ impl GitView {
 
     pub fn update(&mut self, ctx: &Context, folder: Option<&Path>) {
         if self.folder.as_deref() != folder {
+            self.confirmation = None;
+            self.notice = None;
+            self.reviewing = None;
             self.folder = folder.map(Path::to_path_buf);
             self.selection = None;
+            self.snapshot = None;
+            self.refresh();
+        }
+        if let Some(receiver) = &self.reviewing {
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err(tr("Операция прервана", "Operation interrupted").into()),
+            };
+            self.notice = Some(result);
+            self.reviewing = None;
             self.snapshot = None;
             self.refresh();
         }
@@ -116,7 +133,7 @@ impl GitView {
 
     pub fn dock(&mut self, ctx: &Context) {
         let available = ctx.available_rect();
-        let frame = Frame::new().fill(SIDE).inner_margin(Margin::same(10));
+        let frame = Frame::new().fill(side_color()).inner_margin(Margin::same(10));
         if available.width() >= 640.0 {
             let max = (available.width() - 380.0).min(640.0);
             egui::SidePanel::right("git-dock")
@@ -135,7 +152,7 @@ impl GitView {
     fn panel(&mut self, ui: &mut Ui, compact: bool) {
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.horizontal(|ui| {
-            ui.label(semibold(tr("Git", "Git")).size(17.0).color(TEXT));
+            ui.label(semibold(tr("Git", "Git")).size(17.0).color(text_color()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon(
                     ui,
@@ -170,9 +187,9 @@ impl GitView {
                             .as_deref()
                             .unwrap_or_else(|| tr("Отсоединённый HEAD", "Detached HEAD"));
                         let (mark, _) = ui.allocate_exact_size(vec2(14.0, 20.0), Sense::hover());
-                        glyph(ui, Icon::Branches, mark.center(), 13.0, QUIET);
+                        glyph(ui, Icon::Branches, mark.center(), 13.0, quiet_color());
                         ui.add(
-                            Label::new(RichText::new(branch).monospace().color(QUIET)).truncate(),
+                            Label::new(RichText::new(branch).monospace().color(quiet_color())).truncate(),
                         )
                         .on_hover_text(format!("{branch}\n{}", repo.root.display()));
                     });
@@ -202,7 +219,7 @@ impl GitView {
             }
             Some(Err(error)) => {
                 ScrollArea::vertical().show(ui, |ui| {
-                    ui.colored_label(RED, error);
+                    ui.colored_label(red_color(), error);
                 });
                 return;
             }
@@ -217,6 +234,64 @@ impl GitView {
             return;
         }
 
+        if let Some(result) = &self.notice {
+            match result {
+                Ok(()) => { ui.label(tr("Изменения применены", "Changes applied")); }
+                Err(error) => { ui.colored_label(red_color(), error); }
+            }
+        }
+        let mut action = None;
+        if self.reviewing.is_some() {
+            ui.spinner();
+        } else if let Some((key, Ok(patch))) = &repo.preview
+            && self.selection.as_ref() == Some(key)
+            && !patch.truncated && patch.text.starts_with("diff --git ")
+            && !patch.text.contains("\nBinary files ") && !patch.text.contains('\u{fffd}')
+            && key.group != Group::Conflict
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().interact_size.y = 26.0;
+                if key.group == Group::Staged {
+                    if ui.button(tr("Убрать из индекса", "Unstage")).clicked() {
+                        action = Some(Review::Unstage);
+                    }
+                } else {
+                    if ui.button(tr("В индекс", "Stage")).clicked() { action = Some(Review::Stage); }
+                    if key.group == Group::Working && ui.button(tr("Отклонить…", "Discard…")).clicked() {
+                        self.confirmation = Some((key.clone(), patch.text.clone()));
+                    }
+                }
+            });
+            if self.confirmation.as_ref().is_some_and(|(k, text)| k == key && text == &patch.text) {
+                let dialog = egui::Modal::new("discard-diff".into()).show(ui.ctx(), |ui| {
+                    ui.set_max_width(350.0);
+                    ui.label(semibold(tr("Отменить изменения вне индекса?", "Discard unstaged changes?")));
+                    ui.label(&key.path);
+                    ui.label(tr("Это действие нельзя отменить.", "This cannot be undone."));
+                    ui.horizontal(|ui| {
+                        if ui.button(tr("Отмена", "Cancel")).clicked() { ui.close(); }
+                        if ui.button(tr("Отклонить", "Discard")).clicked() {
+                            action = Some(Review::Discard);
+                            ui.close();
+                        }
+                    });
+                });
+                if dialog.should_close() { self.confirmation = None; }
+            } else {
+                self.confirmation = None;
+            }
+            if let Some(action) = action {
+                let (send, receiver) = mpsc::channel();
+                self.reviewing = Some(receiver);
+                self.notice = None;
+                self.job = None;
+                let (root, key, text, ctx) = (repo.root.clone(), key.clone(), patch.text.clone(), ui.ctx().clone());
+                thread::spawn(move || {
+                    let _ = send.send(git::review(&root, &key, &text, action));
+                    ctx.request_repaint();
+                });
+            }
+        }
         let picked = if compact {
             let width = (ui.available_width() * 0.40).min(220.0);
             let picked = egui::SidePanel::left("git-files-compact")
@@ -249,6 +324,8 @@ impl GitView {
             picked
         };
         if let Some(key) = picked {
+            self.confirmation = None;
+            self.notice = None;
             self.selection = Some(key);
             self.refresh();
             ui.ctx().request_repaint();
@@ -291,7 +368,7 @@ fn changes(
                             RichText::new(count.to_string())
                                 .monospace()
                                 .small()
-                                .color(QUIET),
+                                .color(quiet_color()),
                         );
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(
@@ -322,13 +399,13 @@ fn changes(
                         label.append(
                             name,
                             0.0,
-                            TextFormat::simple(FontId::proportional(13.5), TEXT),
+                            TextFormat::simple(FontId::proportional(13.5), text_color()),
                         );
                         if !parent.is_empty() {
                             label.append(
                                 parent,
                                 8.0,
-                                TextFormat::simple(FontId::proportional(12.0), QUIET),
+                                TextFormat::simple(FontId::proportional(12.0), quiet_color()),
                             );
                         }
                         let selected = selection == Some(&change.key);
@@ -363,7 +440,7 @@ fn preview(ui: &mut Ui, repo: &Repository, selection: Option<&ChangeKey>) {
         .iter()
         .find(|change| change.key == *selection)
         .map_or_else(|| selection.path.clone(), change_path);
-    ui.add(Label::new(semibold(name).size(14.0).color(TEXT)).truncate())
+    ui.add(Label::new(semibold(name).size(14.0).color(text_color())).truncate())
         .on_hover_text(&path);
     let group = group_name(selection.group);
     let detail = if parent.is_empty() {
@@ -371,7 +448,7 @@ fn preview(ui: &mut Ui, repo: &Repository, selection: Option<&ChangeKey>) {
     } else {
         format!("{group} · {parent}")
     };
-    ui.add(Label::new(RichText::new(detail).small().color(QUIET)).truncate())
+    ui.add(Label::new(RichText::new(detail).small().color(quiet_color())).truncate())
         .on_hover_text(path);
 
     let patch = repo
@@ -383,7 +460,7 @@ fn preview(ui: &mut Ui, repo: &Repository, selection: Option<&ChangeKey>) {
         None => loading(ui, tr("Загружаем diff…", "Loading diff…")),
         Some(Err(error)) => {
             ScrollArea::vertical().show(ui, |ui| {
-                ui.colored_label(RED, error);
+                ui.colored_label(red_color(), error);
             });
         }
         Some(Ok(patch)) => {
@@ -402,7 +479,7 @@ fn preview(ui: &mut Ui, repo: &Repository, selection: Option<&ChangeKey>) {
                 return;
             }
             Frame::new()
-                .fill(BASE)
+                .fill(base_color())
                 .corner_radius(6)
                 .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
@@ -433,7 +510,7 @@ fn group_color(group: Group) -> Color32 {
         Group::Conflict => CONFLICT,
         Group::Staged => ADDED,
         Group::Working => HUNK,
-        Group::Untracked => QUIET,
+        Group::Untracked => quiet_color(),
     }
 }
 
@@ -441,13 +518,13 @@ fn change_status(status: char) -> (Color32, &'static str) {
     match status {
         'A' => (ADDED, tr("Добавлен", "Added")),
         'M' => (HUNK, tr("Изменён", "Modified")),
-        'D' => (RED, tr("Удалён", "Deleted")),
+        'D' => (red_color(), tr("Удалён", "Deleted")),
         'R' => (HUNK, tr("Переименован", "Renamed")),
         'C' => (ADDED, tr("Скопирован", "Copied")),
         'T' => (HUNK, tr("Изменён тип файла", "File type changed")),
         'U' => (CONFLICT, tr("Конфликт", "Conflict")),
-        '?' => (QUIET, tr("Не отслеживается", "Untracked")),
-        _ => (QUIET, tr("Изменение", "Change")),
+        '?' => (quiet_color(), tr("Не отслеживается", "Untracked")),
+        _ => (quiet_color(), tr("Изменение", "Change")),
     }
 }
 
@@ -461,7 +538,7 @@ fn group_name(group: Group) -> &'static str {
 }
 
 fn muted(ui: &mut Ui, message: &str) {
-    ui.label(RichText::new(message).color(QUIET));
+    ui.label(RichText::new(message).color(quiet_color()));
 }
 
 fn loading(ui: &mut Ui, message: &str) {
@@ -480,17 +557,17 @@ fn highlight(text: &str) -> LayoutJob {
             (HUNK, HUNK_BG)
         } else if line.starts_with("diff ") {
             prefix_width = 0;
-            (TEXT, WELL)
+            (text_color(), well_color())
         } else if prefix_width == 0 || line.starts_with('\\') {
-            (QUIET, Color32::TRANSPARENT)
+            (quiet_color(), Color32::TRANSPARENT)
         } else {
             let columns = &line.as_bytes()[..prefix_width.min(line.len())];
             if columns.contains(&b'+') {
                 (ADDED, ADDED_BG)
             } else if columns.contains(&b'-') {
-                (RED, REMOVED_BG)
+                (red_color(), REMOVED_BG)
             } else {
-                (TEXT, Color32::TRANSPARENT)
+                (text_color(), Color32::TRANSPARENT)
             }
         };
         job.append(
@@ -585,7 +662,7 @@ mod tests {
         assert_eq!(
             backgrounds,
             [
-                WELL, clear, clear, HUNK_BG, REMOVED_BG, ADDED_BG, clear, WELL, HUNK_BG,
+                well_color(), clear, clear, HUNK_BG, REMOVED_BG, ADDED_BG, clear, well_color(), HUNK_BG,
                 REMOVED_BG, ADDED_BG, clear,
             ]
         );

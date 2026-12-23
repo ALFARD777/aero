@@ -1,6 +1,6 @@
 # Aero
 
-**A Windows desktop client for Codex, GitHub Copilot, and Claude Code.** Chat with or without a project folder, attach files, and review Git changes alongside the conversation. Aero connects to agents through the [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) and keeps chat history on your device.
+**A Windows desktop client for Codex, GitHub Copilot, Claude Code, and Cursor.** Chat with or without a project folder, attach files, and review Git changes alongside the conversation. Aero connects to agents through the [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) and keeps chat history on your device.
 
 [![Latest release](https://img.shields.io/github/v/release/ALFARD777/aero)](https://github.com/ALFARD777/aero/releases/latest)
 [![Windows build](https://github.com/ALFARD777/aero/actions/workflows/windows.yml/badge.svg)](https://github.com/ALFARD777/aero/actions/workflows/windows.yml)
@@ -19,19 +19,20 @@
 
 ## Features
 
-- **Agents.** Built-in profiles for Codex, GitHub Copilot, and Claude Code. The first chat in a new project inherits your most recently used agent, model, and session settings. Existing chats keep their own settings. Add any agent that supports ACP v1 over stdio in **Settings → Agents**.
+- **Agents.** Built-in profiles for Codex, GitHub Copilot, Claude Code, and Cursor. The first chat in a new project inherits your most recently used agent, model, and session settings. Existing chats keep their own settings. Add any agent that supports ACP v1 over stdio in **Settings → Agents**.
 - **Chats.** Search conversations, archive chats, and keep a separate draft and message queue in each chat. Use the dots beside the conversation to jump to sent messages. Aero can compact long conversations automatically or through **Context → Compact context** without removing messages from the chat history.
 - **Attachments.** Use the **+** button, drag files into the composer, paste screenshots, or send only the relevant lines of a text file.
-- **Git.** The branch icon opens a read-only panel for the active project, on the right in wide windows or below the chat in narrow ones. Select a changed file to see highlighted additions and deletions. The panel refreshes automatically and requires Git in `PATH`.
+- **Git.** Review a file's diff, stage or unstage it, or confirm discarding unstaged edits. The panel refreshes automatically and requires Git in `PATH`.
+- **Workspace.** Preview code, Markdown, HTML text and images beside the chat. Type `@` to attach a project file or open the integrated terminal to run commands yourself.
 - **Tools.** Connect local or remote [MCP servers](https://modelcontextprotocol.io/) in Settings. If the agent supports ACP child sessions, Aero shows subagent activity in a separate panel.
 - **Skills.** Import a `SKILL.md` file from disk or a public GitHub repository in **Settings → Skills**. All agents share the same library.
-- **Interface.** A dark theme independent of the Windows theme, English and Russian languages, adjustable zoom and accent color, and Windows notifications when agents finish.
+- **Interface.** Four themes, adjustable typography, zoom and accent color, an optional custom title bar, English and Russian languages, and Windows notifications when agents finish.
 
 ## Quick start on Windows
 
 1. Download `Aero-*-windows-x64-setup.exe` from the [latest release](https://github.com/ALFARD777/aero/releases/latest) for Windows 10 or 11 x64. The installer adds Aero to the Start menu and does not require administrator rights. To run without installing, extract `Aero-*-windows-x64-portable.zip` and open `aero.exe`. Both builds are unsigned, so Windows SmartScreen may show a warning.
-2. Install [Node.js](https://nodejs.org/) and make sure `npm` and `npx` are in `PATH`. The built-in agent profiles require them; the installer does not include them.
-3. Start a chat without a project (`Ctrl+Shift+N`) or open a project folder (`Ctrl+O`). Choose an agent and send a message. The first time you connect, `npx` downloads the agent package.
+2. Start a chat without a project (`Ctrl+Shift+N`) or open a project folder (`Ctrl+O`). Choose a built-in agent. Aero installs missing CLI tools on the first connection.
+3. [Sign in if prompted](docs/guide.md#agent-profiles-and-sign-in), then send a message.
 4. If the agent asks you to sign in, follow the prompts in the chat. Model access and quotas depend on your provider account.
 
 The folder icon next to Search opens the project menu, including recently closed projects. To hide a project without deleting its chats, right-click its name and choose **Close project**. You can reopen it from the menu even after restarting Aero.
@@ -42,7 +43,12 @@ The folder icon next to Search opens the project menu, including recently closed
 | `Ctrl+N` | Start a chat in the selected project, or without a project if none is selected |
 | `Ctrl+Shift+N` | Start a chat without a project, using your home directory |
 | `Ctrl+F` | Search chat titles and messages |
+| `Ctrl+Shift+F` | Find a message in the current chat |
+| `Ctrl+K` | Open commands and switch chats |
+| `Ctrl+Shift+E` | Toggle project files |
+| `` Ctrl+` `` | Toggle the terminal |
 | `Ctrl+G` | Open chat history, including archived chats |
+| `Ctrl+B` | Toggle the compact sidebar |
 | `Ctrl+Shift+G` | Toggle the Git panel |
 | `Enter` / `Shift+Enter` | Send a message / insert a new line |
 
@@ -83,3 +89,4 @@ Aero stores skills in the `skills` subdirectory of its data directory. Import th
 ## License
 
 Aero is available under the [MIT License](LICENSE). The bundled [Inter](assets/fonts/OFL-Inter.txt) and [JetBrains Mono](assets/fonts/OFL-JetBrainsMono.txt) fonts use the SIL Open Font License.
+Interface icons are from [Lucide](https://lucide.dev), distributed under the [ISC and MIT licenses](assets/fonts/LICENSE-Lucide.txt).

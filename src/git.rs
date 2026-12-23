@@ -1,6 +1,6 @@
 use crate::locale::tr;
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     thread,
@@ -31,6 +31,42 @@ pub(crate) struct Change {
 pub(crate) struct Patch {
     pub text: String,
     pub truncated: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Review {
+    Stage,
+    Unstage,
+    Discard,
+}
+
+pub(crate) fn review(root: &Path, key: &ChangeKey, shown: &str, action: Review) -> Result<(), String> {
+    let stale = tr("Файл изменился. Проверьте diff заново.", "File changed. Review the diff again.");
+    let repo = inspect(root, Some(key))?.ok_or(stale)?;
+    let (actual, patch) = repo.preview.ok_or(stale)?;
+    let patch = patch?;
+    if actual != *key || patch.truncated || patch.text != shown || shown.contains('\u{fffd}')
+        || !shown.starts_with("diff --git ") || shown.contains("\nBinary files ")
+    {
+        return Err(stale.into());
+    }
+    let mut cmd = command(&repo.root);
+    cmd.args(["apply", "--whitespace=nowarn"]);
+    match (key.group, action) {
+        (Group::Working | Group::Untracked, Review::Stage) => cmd.arg("--cached"),
+        (Group::Staged, Review::Unstage) => cmd.args(["--cached", "--reverse"]),
+        (Group::Working, Review::Discard) => cmd.arg("--reverse"),
+        _ => return Err(tr("Недоступная операция Git", "Unsupported Git operation").into()),
+    };
+    let mut child = cmd.stdin(Stdio::piped()).stderr(Stdio::piped()).stdout(Stdio::null())
+        .spawn().map_err(start_error)?;
+    let mut input = child.stdin.take().unwrap();
+    thread::scope(|scope| {
+        let write = scope.spawn(move || input.write_all(shown.as_bytes()));
+        let output = child.wait_with_output().map_err(start_error)?;
+        if !output.status.success() { return Err(failure(&output)); }
+        write.join().unwrap().map_err(|e| e.to_string())
+    })
 }
 
 pub(crate) struct Repository {
@@ -262,6 +298,8 @@ fn patch(root: &Path, change: &Change) -> Result<Patch, String> {
         "--no-ext-diff",
         "--no-textconv",
         "--no-relative",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
     ]);
     match change.key.group {
         Group::Staged => {
@@ -271,8 +309,12 @@ fn patch(root: &Path, change: &Change) -> Result<Patch, String> {
             cmd.args(["--find-renames", "--", &change.key.path]);
         }
         Group::Untracked => {
-            cmd.args(["--no-index", "--", "/dev/null"])
-                .arg(Path::new(".").join(&change.key.path));
+            cmd.args(["--no-index", "--", "/dev/null"]);
+            if change.key.path == "-" {
+                cmd.arg(Path::new(".").join("-"));
+            } else {
+                cmd.arg(&change.key.path);
+            }
         }
     }
     if let Some(original) = &change.original {
@@ -357,6 +399,27 @@ mod tests {
             .unwrap();
         assert_eq!(actual, key);
         patch.unwrap()
+    }
+
+    #[test]
+    fn review_only_applies_the_current_single_file_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        std::fs::create_dir(root.join("project files")).unwrap();
+        let file = root.join("project files").join("notes.txt");
+        std::fs::write(&file, "first\n").unwrap();
+        let mut key = ChangeKey { group: Group::Untracked, path: "project files/notes.txt".into() };
+        let patch = preview(root, key.group, &key.path);
+        review(root, &key, &patch.text, Review::Stage).unwrap();
+        key.group = Group::Working;
+        std::fs::write(&file, "edited\n").unwrap();
+        let patch = preview(root, key.group, &key.path);
+        std::fs::write(&file, "newer\n").unwrap();
+        assert!(review(root, &key, &patch.text, Review::Discard).is_err());
+        let patch = preview(root, key.group, &key.path);
+        review(root, &key, &patch.text, Review::Discard).unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap().trim(), "first");
     }
 
     #[test]
