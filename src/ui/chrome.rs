@@ -8,7 +8,8 @@ use eframe::egui::{
     RichText, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 
-use crate::model::{DEFAULT_ACCENT, Settings, Theme};
+use crate::model::{Chat, DEFAULT_ACCENT, Item, Project, Role, Settings, Theme};
+use uuid::Uuid;
 
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
@@ -81,6 +82,14 @@ pub fn quiet_color() -> Color32 { COLORS.get().quiet }
 pub fn red_color() -> Color32 { COLORS.get().red }
 pub fn mint() -> Color32 { COLORS.get().accent }
 
+pub(super) fn warning_color() -> Color32 {
+    if COLORS.get().light {
+        Color32::from_rgb(131, 84, 17)
+    } else {
+        Color32::from_rgb(236, 188, 110)
+    }
+}
+
 pub(super) fn reply_font(settings: &Settings) -> FontId {
     let family = if settings.serif {
         FontFamily::Name("display".into())
@@ -114,6 +123,7 @@ pub const CONTROL_HEIGHT: f32 = 36.0;
 pub const PRIMARY_HEIGHT: f32 = 40.0;
 pub const TEXT_FIELD_MARGIN: Margin = Margin::symmetric(8, 8);
 const SIDEBAR_ICON_SIZE: f32 = 32.0;
+const HISTORY_ROW_HEIGHT: f32 = 46.0;
 
 pub fn active() -> Color32 {
     let colors = COLORS.get();
@@ -307,6 +317,8 @@ pub enum Icon {
     Add,
     Open,
     Search,
+    Command,
+    Alert,
     Settings,
     Back,
     Appearance,
@@ -485,6 +497,8 @@ pub fn paint_glyph(painter: &egui::Painter, kind: Icon, center: Pos2, size: f32,
         Icon::Add | Icon::AttachmentMenu => Lucide::Plus,
         Icon::Open => Lucide::FolderOpen,
         Icon::Search => Lucide::Search,
+        Icon::Command => Lucide::Command,
+        Icon::Alert => Lucide::CircleAlert,
         Icon::Settings => Lucide::Settings,
         Icon::Back => Lucide::ArrowLeft,
         Icon::Appearance => Lucide::Palette,
@@ -519,25 +533,30 @@ pub(super) fn navigation_row(
     selected: bool,
     width: f32,
 ) -> Response {
-    row(ui, name, kind, selected, 0.0, width, RowIndicators::default())
+    row(ui, (name, None), kind, selected, 0.0, width, RowIndicators::default())
 }
 
 fn row(
     ui: &mut Ui,
-    name: &str,
+    (name, detail): (&str, Option<&str>),
     kind: Option<Icon>,
     selected: bool,
     inset: f32,
     width: f32,
     indicators: RowIndicators,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, CONTROL_HEIGHT), Sense::click());
+    let height = if detail.is_some() { HISTORY_ROW_HEIGHT } else { CONTROL_HEIGHT };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let status = indicators.status();
     response.widget_info(|| {
         let label = if matches!(kind, Some(Icon::History)) {
             tr("История", "History").into()
         } else {
             let mut label = name.to_owned();
+            if let Some(detail) = detail {
+                label.push_str(" · ");
+                label.push_str(detail);
+            }
             if let Some(status) = status {
                 label.push_str(" · ");
                 label.push_str(status.label());
@@ -581,28 +600,43 @@ fn row(
         );
         text_left = rect.left() + inset + 30.0;
     }
-    let color = if selected {
+    let color = if selected || indicators.unread || detail.is_some() {
         text_color()
     } else {
         quiet_color().lerp_to_gamma(text_color(), t)
     };
-    let family = if selected {
+    let family = if selected || indicators.unread {
         FontFamily::Name("medium".into())
     } else {
         FontFamily::Proportional
     };
-    let reserved = if status.is_some() { 26.0 } else { 10.0 };
+    let max_text = (rect.right() - text_left - if status.is_some() { 26.0 } else { 10.0 }).max(1.0);
     let text = egui::WidgetText::from(RichText::new(name).color(color)).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
-        (rect.right() - text_left - reserved).max(1.0),
+        max_text,
         FontId::new(13.5, family),
     );
-    let elided = text.elided;
-    let top = rect.center().y - text.size().y / 2.0;
+    let mut elided = text.elided;
+    let top = if detail.is_some() { rect.top() + 5.0 } else { rect.center().y - text.size().y / 2.0 };
+    let detail_top = top + text.size().y + 1.0;
     ui.painter().galley(pos2(text_left, top), text, quiet_color());
+    if let Some(detail) = detail {
+        let detail = egui::WidgetText::from(detail).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            max_text,
+            FontId::proportional(11.5),
+        );
+        elided |= detail.elided;
+        ui.painter().galley(pos2(text_left, detail_top), detail, quiet_color());
+    }
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let response = if elided { response.on_hover_text(name) } else { response };
+    let response = if elided {
+        response.on_hover_text(detail.map_or_else(|| name.to_owned(), |detail| format!("{name}\n{detail}")))
+    } else {
+        response
+    };
     if let Some(status) = status {
         status.paint(ui, pos2(rect.right() - 12.0, rect.center().y));
         response.on_hover_text(status.label())
@@ -647,7 +681,7 @@ impl RowStatus {
                 .color(mint())
                 .paint_at(ui, Rect::from_center_size(center, Vec2::splat(13.0))),
             Self::Waiting => paint_lucide(
-                ui.painter(), Lucide::CircleAlert, center, 15.0, Color32::from_rgb(236, 188, 110), 0.0,
+                ui.painter(), Lucide::CircleAlert, center, 15.0, warning_color(), 0.0,
             ),
             Self::Error => paint_lucide(ui.painter(), Lucide::CircleX, center, 15.0, red_color(), 0.0),
             Self::Unread => {
@@ -664,7 +698,11 @@ pub fn wide_button(ui: &mut Ui, kind: Icon, label: &str, hint: &str) -> Response
     let t = ui
         .ctx()
         .animate_bool_responsive(response.id, response.hovered() || response.has_focus());
-    ui.painter().rect_filled(rect, 9, side_color().lerp_to_gamma(active(), t));
+    let fill = if matches!(kind, Icon::Add) { well_color() } else { side_color() };
+    ui.painter().rect_filled(rect, 9, fill.lerp_to_gamma(active(), t));
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, 9, Stroke::new(1.0_f32, mint()), egui::StrokeKind::Inside);
+    }
     let center = pos2(rect.left() + 16.0, rect.center().y);
     if matches!(kind, Icon::Add) {
         ui.painter().circle_filled(center, 10.0, mint());
@@ -672,10 +710,14 @@ pub fn wide_button(ui: &mut Ui, kind: Icon, label: &str, hint: &str) -> Response
     } else {
         glyph(ui, kind, center, 17.0, text_color());
     }
+    let hint = (rect.width() >= 178.0 && !hint.is_empty()).then(|| {
+        ui.painter().layout_no_wrap(hint.into(), FontId::proportional(11.5), quiet_color())
+    });
+    let reserved = hint.as_ref().map_or(12.0, |hint| hint.size().x + 22.0);
     let galley = egui::WidgetText::from(RichText::new(label).color(text_color())).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
-        (rect.width() - 100.0).max(1.0),
+        (rect.width() - 36.0 - reserved).max(1.0),
         FontId::new(13.5, FontFamily::Name("medium".into())),
     );
     ui.painter().galley(
@@ -683,18 +725,35 @@ pub fn wide_button(ui: &mut Ui, kind: Icon, label: &str, hint: &str) -> Response
         galley,
         text_color(),
     );
-    let hint = ui
-        .painter()
-        .layout_no_wrap(hint.into(), FontId::proportional(11.5), quiet_color());
-    ui.painter().galley(
-        pos2(
-            rect.right() - 12.0 - hint.size().x,
-            rect.center().y - hint.size().y / 2.0,
-        ),
-        hint,
-        quiet_color(),
-    );
+    if let Some(hint) = hint {
+        ui.painter().galley(
+            pos2(rect.right() - 12.0 - hint.size().x, rect.center().y - hint.size().y / 2.0),
+            hint,
+            quiet_color(),
+        );
+    }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn chat_matches(chat: &Chat, query: &str) -> bool {
+    chat.display_title().to_lowercase().contains(query)
+        || chat.items.iter().any(|item| {
+            matches!(item, Item::Text { role: Role::User | Role::Agent, text, files }
+                if text.to_lowercase().contains(query)
+                    || files.iter().any(|file| file.name().to_lowercase().contains(query)))
+        })
+}
+
+fn history_date(day: Option<time::Date>, today: time::Date) -> String {
+    match day {
+        Some(day) if day == today => tr("Сегодня", "Today").into(),
+        Some(day) if Some(day) == today.previous_day() => tr("Вчера", "Yesterday").into(),
+        Some(day) => tr(
+            &format!("{:02}.{:02}.{}", day.day(), u8::from(day.month()), day.year()),
+            &format!("{} {}, {}", day.month(), day.day(), day.year()),
+        ).into(),
+        None => tr("Без даты", "Undated").into(),
+    }
 }
 
 impl Aero {
@@ -718,17 +777,11 @@ impl Aero {
                 }
                 self.navigation(ui);
             } else {
-                    if icon(ui, Icon::Sidebar, tr("Развернуть (Ctrl+B)", "Expand (Ctrl+B)"), CONTROL_HEIGHT).clicked() {
-                        self.sidebar = true;
-                    }
-                    ui.add_space(10.0);
                     if icon(ui, Icon::Add, tr("Новый чат (Ctrl+N)", "New chat (Ctrl+N)"), CONTROL_HEIGHT).clicked() {
                         self.apply(self.new_chat_command());
                     }
                     if icon(ui, Icon::Search, tr("Поиск (Ctrl+F)", "Search (Ctrl+F)"), CONTROL_HEIGHT).clicked() {
-                        self.sidebar = true;
-                        self.search_open = true;
-                        self.search_focus = true;
+                        self.focus_sidebar_search();
                     }
                     if icon(ui, Icon::Open, tr("Открыть проект", "Open project"), CONTROL_HEIGHT).clicked() {
                         self.apply(Command::Open);
@@ -779,78 +832,103 @@ impl Aero {
         ctx.request_repaint();
     }
 
+    pub(super) fn focus_sidebar_search(&mut self) {
+        self.sidebar = true;
+        self.search_focus = true;
+    }
+
+    pub(super) fn clear_sidebar_search(&mut self) {
+        self.search.clear();
+        self.desktop.history_matches.clear();
+    }
+
+    fn sidebar_search(&mut self, ui: &mut Ui) -> bool {
+        let mut frame = Frame::new().fill(base_color()).corner_radius(8)
+            .inner_margin(Margin::symmetric(8, 0))
+            .stroke(Stroke::new(1.0_f32, line_color())).begin(ui);
+        let id = ui.make_persistent_id("sidebar-search");
+        let (field, clear) = frame.content_ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(16.0, CONTROL_HEIGHT), Sense::hover());
+            glyph(ui, Icon::Search, rect.center(), 15.0, quiet_color());
+            let empty = self.search.is_empty();
+            let reserved = if empty { 0.0 } else { 26.0 + ui.spacing().item_spacing.x };
+            let response = ui.add(text_field(&mut self.search)
+                .id(id)
+                .frame(false)
+                .margin(Margin::symmetric(0, 6))
+                .desired_width((ui.available_width() - reserved).max(1.0))
+                .hint_text(if self.history_open {
+                    tr("Поиск в истории", "Search history")
+                } else {
+                    tr("Поиск в чатах", "Search chats")
+                }))
+                .on_hover_text(tr(
+                    "Поиск по названиям, сообщениям и файлам (Ctrl+F)",
+                    "Search titles, messages, and files (Ctrl+F)",
+                ));
+            let clear = !empty && icon(ui, Icon::Close, tr("Очистить поиск", "Clear search"), 26.0).clicked();
+            (response, clear)
+        }).inner;
+        if (ui.is_enabled() && std::mem::take(&mut self.search_focus)) || clear {
+            field.request_focus();
+        }
+        if field.has_focus() {
+            frame.frame.stroke.color = mint();
+        }
+        frame.end(ui);
+        if clear {
+            self.clear_sidebar_search();
+        } else if field.changed() {
+            self.desktop.history_matches.clear();
+        }
+        clear || field.changed()
+    }
+
     fn navigation(&mut self, ui: &mut Ui) {
         let mut command = None;
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
         ui.allocate_ui_with_layout(
-            vec2(ui.available_width(), CONTROL_HEIGHT),
-            Layout::left_to_right(Align::Center),
+            vec2(ui.available_width(), PRIMARY_HEIGHT),
+            Layout::right_to_left(Align::Center),
             |ui| {
-                let (mark, _) = ui.allocate_exact_size(vec2(23.0, 28.0), Sense::hover());
-                glyph(ui, Icon::Aero, mark.center(), 19.0, mint());
-                ui.label(RichText::new("Aero").family(FontFamily::Name("display".into())).size(24.0).color(text_color()));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let folder = icon(
-                        ui,
-                        Icon::Open,
-                        tr("Открыть проект", "Open project"),
-                        SIDEBAR_ICON_SIZE,
-                    );
-                    egui::Popup::menu(&folder).show(|ui| {
-                        ui.set_width(240.0);
-                        if ui.button(tr("Открыть проект…", "Open project…")).clicked() {
-                            command = Some(Command::Open);
-                            ui.close();
-                        }
-                        ui.separator();
-                        ui.label(semibold(tr("Недавние проекты", "Recent projects")).color(quiet_color()));
-                        if self.state.closed_projects.is_empty() {
-                            ui.label(
-                                RichText::new(tr("Нет закрытых проектов", "No closed projects"))
-                                    .color(quiet_color()),
-                            );
-                        } else {
-                            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                                for project in &self.state.closed_projects {
-                                    if ui
-                                        .add(egui::Button::new(project.name()).truncate())
-                                        .on_hover_text(project.path.display().to_string())
-                                        .clicked()
-                                    {
-                                        command = Some(Command::OpenProject(project.path.clone()));
-                                        ui.close();
-                                    }
+                let folder = icon(ui, Icon::Open, tr("Открыть проект (Ctrl+O)", "Open project (Ctrl+O)"), CONTROL_HEIGHT);
+                egui::Popup::menu(&folder).show(|ui| {
+                    ui.set_width(240.0);
+                    if ui.button(tr("Открыть проект…", "Open project…")).clicked() {
+                        command = Some(Command::Open);
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.label(semibold(tr("Недавние проекты", "Recent projects")).color(quiet_color()));
+                    if self.state.closed_projects.is_empty() {
+                        ui.weak(tr("Нет закрытых проектов", "No closed projects"));
+                    } else {
+                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                            for project in &self.state.closed_projects {
+                                if ui.add(egui::Button::new(project.name()).truncate())
+                                    .on_hover_text(project.path.display().to_string()).clicked()
+                                {
+                                    command = Some(Command::OpenProject(project.path.clone()));
+                                    ui.close();
                                 }
-                            });
-                        }
-                    });
-                    if icon(
-                        ui,
-                        Icon::Sidebar,
-                        tr("Свернуть (Ctrl+B)", "Collapse (Ctrl+B)"),
-                        SIDEBAR_ICON_SIZE,
-                    )
-                    .clicked()
-                    {
-                        self.sidebar = false;
+                            }
+                        });
                     }
                 });
+                if wide_button(ui, Icon::Add, tr("Новый чат", "New chat"), "Ctrl+N")
+                    .on_hover_text(tr("Новый чат (Ctrl+N)", "New chat (Ctrl+N)")).clicked()
+                    {
+                        command = Some(self.new_chat_command());
+                    }
             },
         );
-        ui.add_space(6.0);
-        ui.spacing_mut().item_spacing.y = 3.0;
-        if wide_button(ui, Icon::Add, tr("Новый чат", "New chat"), "Ctrl N").clicked() {
-            command = Some(self.new_chat_command());
-        }
         if self.state.active_project.is_some_and(|id| !self.state.is_standalone(id))
-            && row(
+            && navigation_row(
                 ui,
                 tr("Чат без проекта", "Chat without a project"),
                 Some(Icon::Add),
                 false,
-                0.0,
                 ui.available_width(),
-                RowIndicators::default(),
             )
             .on_hover_text(tr(
                 "Рабочая папка — домашняя папка (Ctrl+Shift+N)",
@@ -860,246 +938,143 @@ impl Aero {
         {
             command = Some(Command::NewStandalone);
         }
-        if self.search_open {
-            let (response, close) = ui.horizontal(|ui| {
-                let response = ui.add_sized(
-                    [(ui.available_width() - CONTROL_HEIGHT - ui.spacing().item_spacing.x).max(40.0), CONTROL_HEIGHT],
-                    text_field(&mut self.search).hint_text(tr("Чаты, сообщения, файлы", "Chats, messages, files")),
-                );
-                let close = icon(ui, Icon::Close, tr("Закрыть поиск", "Close search"), CONTROL_HEIGHT);
-                (response, close.clicked())
-            }).inner;
-            if std::mem::take(&mut self.search_focus) {
-                response.request_focus();
-            }
-            if response.changed() {
-                self.desktop.history_matches.clear();
-            }
-            if close || (!self.desktop.palette && !self.desktop.find
-                && ui.input(|input| input.key_pressed(egui::Key::Escape))) {
-                self.search_open = false;
-                self.search.clear();
-                self.desktop.history_matches.clear();
-            }
-        } else if wide_button(ui, Icon::Search, tr("Поиск", "Search"), "Ctrl F").clicked() {
-            self.search_open = true;
-            self.search_focus = true;
-        }
-        if wide_button(ui, Icon::Folder, tr("Открыть папку", "Open folder"), "Ctrl O").clicked() {
-            command = Some(Command::Open);
-        }
-        ui.add_space(14.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
             for (history, label) in [(false, tr("Чаты", "Chats")), (true, tr("История", "History"))] {
                 let selected = self.history_open == history;
-                let tab = egui::Button::new(semibold(label).size(13.0).color(if selected { text_color() } else { quiet_color() }))
-                    .stroke(Stroke::NONE)
-                    .fill(if selected { well_color() } else { side_color() });
-                if ui.add_sized([width, 32.0], tab).clicked() {
+                let tab = sidebar_tab(label, selected, 13.0);
+                let response = ui.add_sized([width, CONTROL_HEIGHT], tab);
+                let response = if history {
+                    response.on_hover_text(tr("История (Ctrl+G)", "History (Ctrl+G)"))
+                } else {
+                    response
+                };
+                if response.clicked() {
                     self.history_open = history;
                 }
             }
         });
-        ui.add_space(5.0);
+        let search_changed = self.sidebar_search(ui);
         let history = self.history_open;
+        if history {
+            ui.horizontal(|ui| {
+                for (archived, label) in [(false, tr("Все чаты", "All chats")), (true, tr("Архив", "Archive"))] {
+                    let selected = self.archive_only == archived;
+                    if ui.add(sidebar_tab(label, selected, 12.0).min_size(vec2(0.0, 28.0)))
+                        .clicked()
+                    {
+                        self.archive_only = archived;
+                    }
+                }
+            });
+        }
+        ui.add_space(6.0);
         let separator_height = 6.0;
         let footer_gap = 2.0;
         let footer_height =
             CONTROL_HEIGHT + separator_height + footer_gap + 2.0 * ui.spacing().item_spacing.y;
         let height = (ui.available_height() - footer_height).max(20.0);
         let search = self.search.trim().to_lowercase();
-        let offset = if history {
-            time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC)
-        } else { time::UtcOffset::UTC };
-        let mut found = false;
-        egui::ScrollArea::vertical().id_salt(("project-list", history)).max_height(height).show(ui, |ui| {
+        let filtering = !search.is_empty();
+        let archive_only = history && self.archive_only;
+        let groups: Vec<_> = self.state.chat_groups().filter_map(|project| {
+            let name = self.state.group_name(project);
+            let project_matches = !filtering || name.to_lowercase().contains(&search);
+            let chats: Vec<_> = project.chats.iter().filter(|chat| {
+                (if archive_only { chat.archived } else { history || !chat.archived })
+                    && (project_matches || *self.desktop.history_matches.entry(chat.id)
+                        .or_insert_with(|| chat_matches(chat, &search)))
+            }).collect();
+            let show_empty = !history && !filtering && !self.state.is_standalone(project.id);
+            (!chats.is_empty() || show_empty).then_some((project, name, chats))
+        }).collect();
+        let mut list = egui::ScrollArea::vertical()
+            .id_salt(("project-list", history, archive_only, filtering))
+            .max_height(height);
+        if search_changed {
+            list = list.vertical_scroll_offset(0.0);
+        }
+        let mut search_history = false;
+        list.show(ui, |ui| {
             ui.set_min_height(height);
             ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
-            for project in self.state.chat_groups() {
-                let standalone = self.state.is_standalone(project.id);
-                let name = self.state.group_name(project);
-                let project_matches = search.is_empty() || name.to_lowercase().contains(&search);
-                let mut chats = project.chats.iter().filter(|chat| {
-                    (history || !chat.archived) && (project_matches ||
-                        *self.desktop.history_matches.entry(chat.id).or_insert_with(|| {
-                            chat.display_title().to_lowercase().contains(&search) || chat.items.iter().any(|item| {
-                                matches!(item, crate::model::Item::Text { role: crate::model::Role::User | crate::model::Role::Agent, text, files } if text.to_lowercase().contains(&search) || files.iter().any(|file| file.name().to_lowercase().contains(&search)))
-                            })
-                        }))
-                }).collect::<Vec<_>>();
-                if history {
-                    chats.sort_by_key(|chat| std::cmp::Reverse(chat.updated));
+            if groups.is_empty() {
+                let (title, detail) = if filtering {
+                    (tr("Ничего не найдено", "No matches"),
+                     tr("Попробуйте другой запрос.", "Try a different search."))
+                } else if archive_only {
+                    (tr("Архив пуст", "Archive is empty"),
+                     tr("Здесь будут архивные чаты.", "Archived chats appear here."))
+                } else if history {
+                    (tr("История пока пуста", "No chats in history yet"),
+                     tr("Здесь будут чаты из открытых проектов и чаты без проекта.",
+                        "Chats from open projects and standalone chats appear here."))
                 } else {
-                    chats.sort_by_key(|chat| !chat.pinned);
-                }
-                if chats.is_empty() && (standalone || history || !project_matches) {
-                    continue;
-                }
-                found = true;
-                ui.push_id(project.id, |ui| {
-                    if history {
-                        ui.add(egui::Label::new(semibold(&name).small().color(quiet_color())).truncate());
-                    } else {
-                        let hovered = ui.rect_contains_pointer(Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), CONTROL_HEIGHT)));
-                        ui.horizontal(|ui| {
-                            let width = (ui.available_width() - SIDEBAR_ICON_SIZE - ui.spacing().item_spacing.x).max(40.0);
-                            let kind = if project.collapsed && search.is_empty() { Icon::Right } else if standalone { Icon::Down } else { Icon::Folder };
-                            let response = row(ui, &name, Some(kind), false, 0.0, width, RowIndicators::default());
-                            if response.clicked() {
-                                command = Some(Command::Toggle(project.id));
-                            }
-                            if standalone {
-                                response.on_hover_text(project.path.display().to_string());
-                            } else {
-                                response.context_menu(|ui| {
-                                    let can_close = !project.chats.iter().any(|chat| {
-                                        self.runtime.get(&chat.id).is_some_and(super::Runtime::blocks_archive)
-                                    });
-                                    if ui.add_enabled(can_close, egui::Button::new(tr("Закрыть проект", "Close project")))
-                                        .on_disabled_hover_text(tr(
-                                            "Дождитесь завершения работы агентов.",
-                                            "Wait for the agents to finish.",
-                                        ))
-                                        .clicked()
-                                    {
-                                        command = Some(Command::CloseProject(project.id));
-                                        ui.close();
-                                    }
-                                    if ui.button(tr("Убрать проект…", "Remove project…")).clicked() {
-                                        command = Some(Command::RemoveProject(project.id, name.clone()));
-                                        ui.close();
-                                    }
-                                });
-                            }
-                            if hovered || self.state.active_project == Some(project.id) {
-                                if icon(ui, Icon::Add, tr("Новый чат", "New chat"), SIDEBAR_ICON_SIZE).clicked() {
-                                    command = Some(Command::New(project.id));
-                                }
-                            } else {
-                                ui.add_space(SIDEBAR_ICON_SIZE);
-                            }
-                        });
-                    }
-                    if history || !project.collapsed || !search.is_empty() {
-                        if chats.is_empty() {
-                            ui.horizontal(|ui| {
-                                ui.add_space(12.0);
-                                ui.add(egui::Label::new(RichText::new(
-                                    tr("Нет активных чатов", "No active chats"),
-                                ).small().color(quiet_color())).truncate());
-                            });
-                        }
-                        let mut previous_date = None;
-                        for chat in chats {
-                            if history {
-                                let day = (chat.updated > 0).then(|| time::OffsetDateTime::from_unix_timestamp(chat.updated).ok())
-                                    .flatten().map(|date| date.to_offset(offset).date());
-                                if previous_date != Some(day) {
-                                    let label = day.map_or_else(|| tr("Без даты", "Undated").to_owned(), |d| d.to_string());
-                                    ui.label(RichText::new(label).small().color(quiet_color()));
-                                    previous_date = Some(day);
-                                }
-                            }
-                            ui.push_id(chat.id, |ui| {
-                                let runtime = self.runtime.get(&chat.id);
-                                let can_archive = !chat.archived && !runtime.is_some_and(super::Runtime::blocks_archive);
-                                let activity = runtime.and_then(|runtime| {
-                                    if runtime.needs_input() { Some(RowStatus::Waiting) }
-                                    else if runtime.running || runtime.subagents.working() { Some(RowStatus::Working) }
-                                    else if runtime.error.is_some() { Some(RowStatus::Error) }
-                                    else { None }
-                                });
-                                let indicators = RowIndicators { activity, unread: chat.unread };
-                                let archive = tr("Архивировать чат", "Archive chat");
-                                let restore = tr("Восстановить чат", "Restore chat");
-                                let response = ui.horizontal(|ui| {
-                                    let width = ui.available_width();
-                                    let hovered = ui.rect_contains_pointer(Rect::from_min_size(ui.cursor().min, vec2(width, CONTROL_HEIGHT)));
-                                    let selected = self.state.selected == Some(chat.id);
-                                    if selected && can_archive {
-                                        ui.painter().rect_filled(Rect::from_min_size(ui.cursor().min, vec2(width, CONTROL_HEIGHT)), 8, active());
-                                    }
-                                    let response = row(
-                                        ui, chat.display_title(), if chat.archived { Some(Icon::Archive) } else { chat.pinned.then_some(Icon::Pin) },
-                                        selected, 14.0,
-                                        if can_archive { width - SIDEBAR_ICON_SIZE - ui.spacing().item_spacing.x } else { width }, indicators,
-                                    );
-                                    let archive_focused = ui.memory(|mem| mem.has_focus(ui.next_auto_id()));
-                                    if can_archive && (hovered || response.has_focus() || archive_focused) {
-                                        if icon(ui, Icon::Archive, archive, SIDEBAR_ICON_SIZE).clicked() {
-                                            command = Some(Command::Archive(project.id, chat.id));
-                                        }
-                                    }
-                                    response
-                                }).inner;
-                                if response.clicked() {
-                                    command = Some(Command::Select(project.id, chat.id));
-                                }
-                                if let Some(error) = runtime.and_then(|runtime| runtime.title_error.as_deref()) {
-                                    response.clone().on_hover_text(format!(
-                                        "{} {error}",
-                                        tr("Не удалось создать название чата.", "Could not generate a chat title."),
-                                    ));
-                                }
-                                if chat.archived {
-                                    response.clone().on_hover_text(restore);
-                                } else if can_archive && response.has_focus() && ui.input_mut(|input| {
-                                    input.modifiers.matches_exact(egui::Modifiers::SHIFT)
-                                        && input.consume_key(egui::Modifiers::SHIFT, egui::Key::Backspace)
-                                }) {
-                                    command = Some(Command::Archive(project.id, chat.id));
-                                }
-                                response.context_menu(|ui| {
-                                    if ui.button(if chat.pinned { tr("Открепить", "Unpin") } else { tr("Закрепить", "Pin") }).clicked() {
-                                        command = Some(Command::Pin(chat.id));
-                                        ui.close();
-                                    }
-                                    if ui.add_enabled(
-                                        chat.has_context(),
-                                        egui::Button::new(tr("Копировать контекст", "Copy context")),
-                                    ).clicked() {
-                                        ui.ctx().copy_text(chat.copyable_context());
-                                        ui.close();
-                                    }
-                                    if chat.archived {
-                                        if ui.button(restore).clicked() {
-                                            command = Some(Command::Select(project.id, chat.id));
-                                            ui.close();
-                                        }
-                                    } else if ui.add_enabled(can_archive, egui::Button::new(archive))
-                                        .on_disabled_hover_text(tr("Дождитесь завершения работы агента", "Wait for the agent to finish"))
-                                        .clicked()
-                                    {
-                                        command = Some(Command::Archive(project.id, chat.id));
-                                        ui.close();
-                                    }
-                                    if ui.button(tr("Переименовать", "Rename")).clicked() {
-                                        command = Some(Command::Rename(chat.id, chat.display_title().to_owned()));
-                                        ui.close();
-                                    }
-                                    if ui.button(tr("Удалить", "Delete")).clicked() {
-                                        command = Some(Command::Remove(chat.id, chat.display_title().to_owned()));
-                                        ui.close();
-                                    }
-                                });
-                            });
-                        }
+                    (tr("Нет активных чатов", "No active chats"),
+                     tr("Создайте чат или откройте проект.", "Start a chat or open a project."))
+                };
+                Frame::new().inner_margin(Margin::symmetric(8, 8)).show(ui, |ui| {
+                    ui.label(semibold(title).size(13.0).color(text_color()));
+                    ui.label(RichText::new(detail).small().color(quiet_color()));
+                    if filtering && !history {
+                        search_history = ui.link(tr("Искать в истории", "Search history")).clicked();
                     }
                 });
-                ui.add_space(6.0);
-            }
-            if !found {
-                let message = if !history && search.is_empty() {
-                    tr("Здесь появятся ваши чаты", "Your chats will appear here")
-                } else if search.is_empty() {
-                    tr("История пока пуста", "No chats in history yet")
-                } else {
-                    tr("Ничего не найдено", "No matches")
-                };
-                ui.label(RichText::new(message).small().color(quiet_color()));
+            } else if history {
+                let mut rows: Vec<_> = groups.iter().flat_map(|(project, name, chats)| {
+                    chats.iter().map(move |&chat| (project.id, name.as_str(), chat))
+                }).collect();
+                rows.sort_by_key(|(_, _, chat)| std::cmp::Reverse(chat.updated));
+                let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+                let today = time::OffsetDateTime::now_utc().to_offset(offset).date();
+                let mut previous = None;
+                for (project, name, chat) in rows {
+                    let day = (chat.updated > 0)
+                        .then(|| time::OffsetDateTime::from_unix_timestamp(chat.updated).ok())
+                        .flatten().map(|date| date.to_offset(offset).date());
+                    if previous != Some(day) {
+                        if previous.is_some() {
+                            ui.add_space(8.0);
+                        }
+                        sidebar_heading(ui, &history_date(day, today));
+                        previous = Some(day);
+                    }
+                    let detail = if chat.archived {
+                        format!("{} · {name}", tr("Архив", "Archived"))
+                    } else {
+                        name.to_owned()
+                    };
+                    self.chat_row(ui, project, chat, Some(&detail), &mut command);
+                }
+            } else {
+                for (project, name, mut chats) in groups {
+                    ui.push_id(project.id, |ui| {
+                        if filtering {
+                            sidebar_heading(ui, &name);
+                        } else {
+                            self.project_heading(ui, project, &name, &mut command);
+                        }
+                        if !project.collapsed || filtering {
+                            if chats.is_empty() {
+                                Frame::new().inner_margin(Margin::symmetric(18, 2)).show(ui, |ui| {
+                                    ui.weak(tr("Нет активных чатов", "No active chats"));
+                                });
+                            }
+                            chats.sort_by_key(|chat| (!chat.pinned, std::cmp::Reverse(chat.updated)));
+                            for chat in chats {
+                                self.chat_row(ui, project.id, chat, None, &mut command);
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
             }
         });
+        if search_history {
+            self.history_open = true;
+            self.archive_only = false;
+        }
         ui.add(egui::Separator::default().spacing(separator_height));
         ui.add_space(footer_gap);
         ui.horizontal(|ui| {
@@ -1132,13 +1107,152 @@ impl Aero {
             self.apply(command);
         }
     }
+
+    fn project_heading(&self, ui: &mut Ui, project: &Project, name: &str, command: &mut Option<Command>) {
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - SIDEBAR_ICON_SIZE - ui.spacing().item_spacing.x).max(1.0);
+            let chevron = if project.collapsed { Icon::Right } else { Icon::Down };
+            let row = navigation_row(ui, name, Some(chevron), false, width)
+                .on_hover_text(project.path.display().to_string());
+            if row.clicked() {
+                *command = Some(Command::Toggle(project.id));
+            }
+            if !self.state.is_standalone(project.id) {
+                row.context_menu(|ui| {
+                    let can_close = !project.chats.iter().any(|chat| {
+                        self.runtime.get(&chat.id).is_some_and(super::Runtime::blocks_archive)
+                    });
+                    if ui.add_enabled(can_close, egui::Button::new(tr("Закрыть проект", "Close project")))
+                        .on_disabled_hover_text(tr("Дождитесь завершения работы агентов.", "Wait for the agents to finish."))
+                        .clicked()
+                    {
+                        *command = Some(Command::CloseProject(project.id));
+                        ui.close();
+                    }
+                    if ui.button(tr("Убрать проект…", "Remove project…")).clicked() {
+                        *command = Some(Command::RemoveProject(project.id, name.to_owned()));
+                        ui.close();
+                    }
+                });
+            }
+            if icon(ui, Icon::Add, tr("Новый чат в этой группе", "New chat in this group"), SIDEBAR_ICON_SIZE).clicked() {
+                *command = Some(Command::New(project.id));
+            }
+        });
+    }
+
+    fn chat_row(&self, ui: &mut Ui, project: Uuid, chat: &Chat, detail: Option<&str>, command: &mut Option<Command>) {
+        ui.push_id(chat.id, |ui| {
+            let runtime = self.runtime.get(&chat.id);
+            let can_archive = !chat.archived && !runtime.is_some_and(super::Runtime::blocks_archive);
+            let activity = runtime.and_then(|runtime| {
+                if runtime.needs_input() { Some(RowStatus::Waiting) }
+                else if runtime.running || runtime.subagents.working() { Some(RowStatus::Working) }
+                else if runtime.error.is_some() { Some(RowStatus::Error) }
+                else { None }
+            });
+            let archive = tr("Архивировать чат", "Archive chat");
+            let restore = tr("Восстановить чат", "Restore chat");
+            let title = chat.display_title();
+            let height = if detail.is_some() { HISTORY_ROW_HEIGHT } else { CONTROL_HEIGHT };
+            let response = ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), height),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), height));
+                let selected = self.state.selected == Some(chat.id);
+                let has_action = can_archive || chat.archived;
+                if selected && has_action {
+                    ui.painter().rect_filled(rect, 8, active());
+                }
+                let width = rect.width() - if has_action { SIDEBAR_ICON_SIZE + ui.spacing().item_spacing.x } else { 0.0 };
+                let response = row(
+                    ui, (title, detail), chat.pinned.then_some(Icon::Pin),
+                    selected, if detail.is_some() { 0.0 } else { 14.0 },
+                    width, RowIndicators { activity, unread: chat.unread },
+                );
+                let action_focused = ui.memory(|mem| mem.has_focus(ui.next_auto_id()));
+                if chat.archived {
+                    if icon(ui, Icon::Reset, restore, SIDEBAR_ICON_SIZE).clicked() {
+                        *command = Some(Command::Select(project, chat.id));
+                    }
+                } else if can_archive && (selected || ui.rect_contains_pointer(rect) || response.has_focus() || action_focused)
+                    && icon(ui, Icon::Archive, archive, SIDEBAR_ICON_SIZE).clicked()
+                {
+                    *command = Some(Command::Archive(project, chat.id));
+                }
+                response
+                },
+            ).inner;
+            if response.clicked() {
+                *command = Some(Command::Select(project, chat.id));
+            }
+            if let Some(error) = runtime.and_then(|runtime| runtime.title_error.as_deref()) {
+                response.clone().on_hover_text(format!(
+                    "{} {error}",
+                    tr("Не удалось создать название чата.", "Could not generate a chat title."),
+                ));
+            }
+            if chat.archived {
+                response.clone().on_hover_text(restore);
+            } else if can_archive && response.has_focus() && ui.input_mut(|input| {
+                input.modifiers.matches_exact(egui::Modifiers::SHIFT)
+                    && input.consume_key(egui::Modifiers::SHIFT, egui::Key::Backspace)
+            }) {
+                *command = Some(Command::Archive(project, chat.id));
+            }
+            response.context_menu(|ui| {
+                if ui.button(if chat.pinned { tr("Открепить", "Unpin") } else { tr("Закрепить", "Pin") }).clicked() {
+                    *command = Some(Command::Pin(chat.id));
+                    ui.close();
+                }
+                if ui.add_enabled(chat.has_context(), egui::Button::new(tr("Копировать контекст", "Copy context"))).clicked() {
+                    ui.ctx().copy_text(chat.copyable_context());
+                    ui.close();
+                }
+                if chat.archived {
+                    if ui.button(restore).clicked() {
+                        *command = Some(Command::Select(project, chat.id));
+                        ui.close();
+                    }
+                } else if ui.add_enabled(can_archive, egui::Button::new(archive))
+                    .on_disabled_hover_text(tr("Дождитесь завершения работы агента", "Wait for the agent to finish")).clicked()
+                {
+                    *command = Some(Command::Archive(project, chat.id));
+                    ui.close();
+                }
+                if ui.button(tr("Переименовать", "Rename")).clicked() {
+                    *command = Some(Command::Rename(chat.id, title.to_owned()));
+                    ui.close();
+                }
+                if ui.button(tr("Удалить", "Delete")).clicked() {
+                    *command = Some(Command::Remove(chat.id, title.to_owned()));
+                    ui.close();
+                }
+            });
+        });
+    }
+}
+
+fn sidebar_heading(ui: &mut Ui, label: &str) {
+    Frame::new().inner_margin(Margin::symmetric(10, 3)).show(ui, |ui| {
+        ui.add(egui::Label::new(semibold(label).small().color(quiet_color())).truncate());
+    });
+}
+
+fn sidebar_tab(label: &str, selected: bool, size: f32) -> egui::Button<'_> {
+    let text = semibold(label)
+        .size(size)
+        .color(if selected { text_color() } else { quiet_color() });
+    let button = egui::Button::new(text).small().selected(selected)
+        .frame_when_inactive(selected).truncate();
+    if selected { button.fill(active()) } else { button }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Chat, Project, State, presets};
-    use uuid::Uuid;
+    use crate::model::{State, presets};
 
     #[test]
     fn custom_accents_remain_readable_on_each_theme() {
@@ -1239,7 +1353,7 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         rect = row(
                             ui,
-                            title,
+                            (title, None),
                             None,
                             false,
                             12.0,
@@ -1426,7 +1540,7 @@ mod tests {
             );
             output.shapes.iter().any(|clipped| {
                 matches!(&clipped.shape, Shape::Text(text)
-                    if text.galley.text() == tr("Без проекта", "No project"))
+                    if text.galley.text().ends_with(tr("Без проекта", "No project")))
             })
         };
 
@@ -1449,15 +1563,27 @@ mod tests {
         let project_id = Uuid::new_v4();
         let mut chat = Chat::new(presets()[0].clone());
         chat.title = "Archive target".into();
+        chat.updated -= 86400;
         let chat_id = chat.id;
+        let mut newer = Chat::new(presets()[0].clone());
+        newer.title = "Newer project chat".into();
         let state = State {
-            projects: vec![Project {
-                id: project_id,
-                path: "fixture".into(),
-                collapsed: false,
-                last_chat: Some(chat_id),
-                chats: vec![chat],
-            }],
+            projects: vec![
+                Project {
+                    id: project_id,
+                    path: "fixture".into(),
+                    collapsed: false,
+                    last_chat: Some(chat_id),
+                    chats: vec![chat],
+                },
+                Project {
+                    id: Uuid::new_v4(),
+                    path: "other fixture".into(),
+                    collapsed: false,
+                    last_chat: None,
+                    chats: vec![newer],
+                },
+            ],
             active_project: Some(project_id),
             selected: Some(chat_id),
             ..Default::default()
@@ -1528,7 +1654,31 @@ mod tests {
             }],
         );
         assert!(empty_pos(&history).is_none());
-        let title = title_pos(&history).expect("archived chat is in history");
+        let older = title_pos(&history).expect("archived chat is in history");
+        let newer = text_pos(&history, "Newer project chat").expect("newer chat is in history");
+        assert!(newer.y < older.y);
+
+        let filter = text_pos(&history, tr("Архив", "Archive")).expect("archive filter is visible");
+        let filtered = click(&mut app, filter);
+        assert!(app.archive_only);
+        assert!(text_pos(&filtered, "Newer project chat").is_none());
+        assert!(title_pos(&filtered).is_some());
+
+        app.focus_sidebar_search();
+        render(&mut app, Vec::new());
+        let unmatched = render(&mut app, vec![egui::Event::Text("unmatched query".into())]);
+        assert!(title_pos(&unmatched).is_none());
+        let cleared = render(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let title = title_pos(&cleared).expect("clearing search keeps the archive filter");
         click(&mut app, title);
         assert!(!app.history_open);
         assert_eq!(app.state.selected, Some(chat_id));

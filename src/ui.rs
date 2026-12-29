@@ -17,6 +17,7 @@ use crate::{
     notify::{self, Kind},
     quota::{Limit, Provider},
 };
+use desktop::Notice;
 use eframe::egui::{self, Context, Key, Modifiers, Vec2};
 use egui_commonmark::CommonMarkCache;
 use std::{
@@ -187,15 +188,17 @@ pub struct Aero {
     quotas: HashMap<Provider, AccountQuota>,
     drafts: HashMap<Uuid, Draft>,
     focus_input: bool,
-    search_open: bool,
     start_message: String,
     search_focus: bool,
     search: String,
     sidebar: bool,
     git_view: git_view::GitView,
     history_open: bool,
+    archive_only: bool,
     dialog: Option<Dialog>,
     settings_view: settings::SettingsView,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    updater: crate::update::Updater,
     markdown: CommonMarkCache,
     transcript_layout: conversation::TranscriptLayout,
     send: mpsc::Sender<SessionEvent>,
@@ -346,15 +349,17 @@ impl Aero {
             drafts: HashMap::new(),
             save_at: None,
             focus_input: false,
-            search_open: false,
             start_message: String::new(),
             search_focus: false,
             search: String::new(),
             sidebar: true,
             git_view: git_view::GitView::default(),
             history_open: false,
+            archive_only: false,
             dialog: None,
             settings_view: settings::SettingsView::default(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            updater: Default::default(),
             markdown: CommonMarkCache::default(),
             transcript_layout: conversation::TranscriptLayout::default(),
             send,
@@ -393,17 +398,25 @@ impl Aero {
         }
     }
 
-    fn notify(&mut self, ctx: &Context, id: Uuid, message: &str, kind: Kind) {
-        let focused = ctx.input(|input| input.viewport().focused).unwrap_or(true);
-        if focused && let Some(chat) = self.chat_mut(id) {
-            let notice = format!("{} · {message}", chat.display_title());
-            self.desktop.toast(notice);
-        }
-        if focused && kind == Kind::Standard {
+    fn notify(&mut self, ctx: &Context, id: Uuid, notice: Notice) {
+        let Some((project, chat)) = self.state.chat_groups().find_map(|project| {
+            let chat = project.chats.iter().find(|chat| chat.id == id)?;
+            Some((project.id, chat))
+        }) else {
             return;
+        };
+        let focused = ctx.input(|input| input.viewport().focused).unwrap_or(true);
+        let kind = if notice == Notice::AllDone {
+            Kind::AllDone
+        } else {
+            Kind::Standard
+        };
+        if !focused || kind == Kind::AllDone {
+            notify::show(notice.title(), chat.display_title(), kind);
         }
-        if let Some(chat) = self.chat_mut(id) {
-            notify::show(message, &chat.title, kind);
+        if focused {
+            self.desktop
+                .toast(notice, chat.display_title().to_owned(), Some((project, id)));
         }
     }
 
@@ -589,12 +602,7 @@ impl Aero {
                         runtime.subagents.show(child);
                     }
                     runtime.permissions.push(permission);
-                    self.notify(
-                        ctx,
-                        id,
-                        tr("Требуется ваше решение", "Your input is needed"),
-                        Kind::Standard,
-                    );
+                    self.notify(ctx, id, Notice::NeedsInput);
                 }
                 Event::PermissionClosed(ticket) => runtime
                     .permissions
@@ -755,12 +763,7 @@ impl Aero {
             if agent_finished && !self.runtime.values().any(Runtime::agent_working) {
                 all_done = Some(id);
             } else if turn_notice {
-                self.notify(
-                    ctx,
-                    id,
-                    tr("Агент завершил работу", "The agent has finished"),
-                    Kind::Standard,
-                );
+                self.notify(ctx, id, Notice::Finished);
             }
         }
         all_done.filter(|_| !self.runtime.values().any(Runtime::agent_working))
@@ -933,6 +936,8 @@ impl Aero {
                     });
                     project.collapsed = false;
                     project.chats.insert(0, chat);
+                    self.history_open = false;
+                    self.clear_sidebar_search();
                     self.apply(Command::Select(project_id, id));
                 }
             }
@@ -983,6 +988,9 @@ impl Aero {
                 if !self.runtime.get(&chat).is_some_and(Runtime::blocks_archive)
                     && self.state.archive_chat(project, chat)
                 {
+                    if let Some(title) = self.chat_mut(chat).map(|chat| chat.display_title().to_owned()) {
+                        self.desktop.toast(Notice::Archived, title, Some((project, chat)));
+                    }
                     self.changed();
                 }
             }
@@ -1318,6 +1326,11 @@ impl Aero {
             }
             return;
         }
+        if self.sidebar && !self.search.is_empty() && !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.clear_sidebar_search();
+        }
         if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma)) {
             egui::Popup::close_all(ctx);
             self.apply(Command::Settings);
@@ -1349,9 +1362,7 @@ impl Aero {
             self.apply(self.new_chat_command());
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::F)) {
-            self.sidebar = true;
-            self.search_open = true;
-            self.search_focus = true;
+            self.focus_sidebar_search();
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::B)) {
             self.sidebar = !self.sidebar;
@@ -1479,7 +1490,7 @@ impl Aero {
 
 impl eframe::App for Aero {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
-        egui::Rgba::from(chrome::side_color()).to_array()
+        chrome::side_color().to_normalized_gamma_f32()
     }
 
     #[cfg(windows)]
@@ -1492,12 +1503,7 @@ impl eframe::App for Aero {
 
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         if let Some(id) = self.events(ctx) {
-            self.notify(
-                ctx,
-                id,
-                tr("Все агенты завершили работу", "All agents have finished"),
-                Kind::AllDone,
-            );
+            self.notify(ctx, id, Notice::AllDone);
         }
         self.shortcuts(ctx);
         self.title_bar(ctx);
@@ -1507,6 +1513,20 @@ impl eframe::App for Aero {
             self.layout(ctx);
             self.dialogs(ctx);
             self.auto_connect_selected(ctx);
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(version) = self.updater.poll(
+            ctx,
+            self.state.settings.auto_update && self.store.is_some() && !cfg!(debug_assertions),
+        ) {
+            self.desktop.toast(
+                Notice::Updated,
+                format!(
+                    "Aero {version} · {}",
+                    tr("вступит в силу при следующем запуске", "takes effect next time you open Aero"),
+                ),
+                None,
+            );
         }
         self.overlays(ctx);
         chrome::update_hover_cursor(ctx);

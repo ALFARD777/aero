@@ -3,6 +3,8 @@
 mod acp;
 mod attachment;
 mod git;
+#[cfg(windows)]
+mod https;
 mod icon;
 mod locale;
 mod mcp;
@@ -12,6 +14,8 @@ mod process;
 mod quota;
 mod skills;
 mod ui;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod update;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

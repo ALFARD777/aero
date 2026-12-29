@@ -147,6 +147,12 @@ fn install_cursor() -> io::Result<()> {
     )
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn unpack_update(dir: &Path, version: &semver::Version) -> io::Result<()> {
+    let script = include_str!("unpack-update.ps1");
+    run_script(dir, &format!("$version = '{version}'\n{script}"))
+}
+
 fn run_script(dir: &Path, script: &str) -> io::Result<()> {
     let root = env::var_os("SystemRoot")
         .map(PathBuf::from)

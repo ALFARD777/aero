@@ -10,6 +10,8 @@ use std::{
 mod install;
 #[cfg(windows)]
 pub(crate) use install::ensure_cli;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use install::unpack_update;
 
 pub struct AgentProcess {
     pub child: Child,

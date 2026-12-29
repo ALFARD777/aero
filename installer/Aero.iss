@@ -36,3 +36,6 @@ Name: "{group}\Aero"; Filename: "{app}\aero.exe"; WorkingDir: "{app}"; AppUserMo
 
 [Run]
 Filename: "{app}\aero.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,Aero}"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+Type: files; Name: "{app}\aero.exe.aero-previous"

@@ -41,6 +41,8 @@ impl SettingsView {
     fn dismiss_confirmation(&mut self) -> bool {
         match self.tab {
             Tab::Appearance => false,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Tab::Updates => false,
             Tab::Agents => self
                 .agent_form
                 .as_mut()
@@ -72,9 +74,11 @@ enum Tab {
     Agents,
     Skills,
     Mcp,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    Updates,
 }
 
-fn tabs() -> [(Tab, Icon, &'static str, Key); 4] {
+fn tabs() -> impl ExactSizeIterator<Item = (Tab, Icon, &'static str, Key)> {
     [
         (
             Tab::Appearance,
@@ -85,7 +89,15 @@ fn tabs() -> [(Tab, Icon, &'static str, Key); 4] {
         (Tab::Agents, Icon::Agents, tr("Агенты", "Agents"), Key::Num2),
         (Tab::Skills, Icon::Skills, tr("Скиллы", "Skills"), Key::Num3),
         (Tab::Mcp, Icon::Connect, tr("MCP", "MCP"), Key::Num4),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        (
+            Tab::Updates,
+            Icon::Refresh,
+            tr("Обновления", "Updates"),
+            Key::Num5,
+        ),
     ]
+    .into_iter()
 }
 
 #[derive(Default)]
@@ -99,7 +111,7 @@ struct AgentForm {
 }
 
 impl Aero {
-    fn close_settings(&mut self) {
+    pub(super) fn close_settings(&mut self) {
         self.settings_view.close();
         self.focus_input = self.state.selected.is_some();
     }
@@ -169,6 +181,8 @@ impl Aero {
         let tab = self.settings_view.tab;
         let editing = match tab {
             Tab::Appearance => false,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Tab::Updates => false,
             Tab::Agents => self.settings_view.agent_form.is_some(),
             Tab::Mcp => self.settings_view.mcp.is_editing(),
             Tab::Skills => self.settings_view.skills.is_editing(),
@@ -215,6 +229,8 @@ impl Aero {
         let writable = self.store.is_some();
         match tab {
             Tab::Appearance => self.appearance(ui),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Tab::Updates => self.updates(ui, writable),
             Tab::Agents => self.agents(ui, writable),
             Tab::Mcp => match Store::mcp_path() {
                 Ok(path) => self.settings_view.mcp.show(ui, &path, writable),
@@ -265,10 +281,16 @@ impl Aero {
                 });
             ui.add_space(10.0);
         }
-        let icons = wide || ui.available_size_before_wrap().x >= 436.0;
+        let tabs = tabs();
+        let icons = wide || ui.available_size_before_wrap().x >= 109.0 * tabs.len() as f32;
         let focus = std::mem::take(&mut self.settings_view.focus_tab);
-        for (tab, kind, label, key) in tabs() {
+        for (tab, kind, title, key) in tabs {
             let selected = self.settings_view.tab == tab;
+            let label = if !icons && tab == Tab::Appearance {
+                tr("Вид", "Appearance")
+            } else {
+                title
+            };
             let width = if wide {
                 ui.available_width()
             } else {
@@ -294,8 +316,101 @@ impl Aero {
                     quiet_color(),
                 );
             }
-            if row.on_hover_text(format!("{label} ({hint})")).clicked() {
+            if row.on_hover_text(format!("{title} ({hint})")).clicked() {
                 self.settings_view.select(tab);
+            }
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn updates(&mut self, ui: &mut Ui, writable: bool) {
+        use crate::update::Status;
+
+        page_header(ui, tr("Обновления", "Updates"), |ui| {
+            description(
+                ui,
+                &format!(
+                    "{} {}",
+                    tr("Версия Aero", "Aero version"),
+                    env!("CARGO_PKG_VERSION")
+                ),
+            );
+        });
+        ui.add_space(8.0);
+        let checkbox = egui::Checkbox::new(
+            &mut self.state.settings.auto_update,
+            tr(
+                "Проверять и устанавливать обновления автоматически",
+                "Automatically check for and install updates",
+            ),
+        );
+        if ui.add_enabled(writable, checkbox).changed() {
+            self.changed();
+        }
+        if !writable {
+            return;
+        }
+        if !self.state.settings.auto_update {
+            description(
+                ui,
+                tr(
+                    "Aero не будет обращаться к GitHub за обновлениями.",
+                    "Aero won’t contact GitHub for updates.",
+                ),
+            );
+            return;
+        }
+        if cfg!(debug_assertions) {
+            description(
+                ui,
+                tr(
+                    "В отладочных сборках проверка обновлений не выполняется.",
+                    "Debug builds do not check for updates.",
+                ),
+            );
+            return;
+        }
+        description(
+            ui,
+            tr(
+                "Aero ищет стабильные версии на GitHub при запуске и каждые 6 часов. Обновления вступают в силу при следующем запуске.",
+                "Aero checks GitHub for stable releases at startup and every 6 hours. Updates take effect the next time you open Aero.",
+            ),
+        );
+        section_break(ui);
+        match &self.updater.status {
+            Status::Checking => {
+                description(ui, tr("Проверяем обновления…", "Checking for updates…"))
+            }
+            Status::Downloading(version) => description(
+                ui,
+                &format!("{} Aero {version}…", tr("Загружаем", "Downloading")),
+            ),
+            Status::Preparing => {
+                description(ui, tr("Готовим обновление…", "Preparing the update…"))
+            }
+            Status::Current => description(
+                ui,
+                tr("Установлена последняя версия.", "Aero is up to date."),
+            ),
+            Status::Installed(version) => description(
+                ui,
+                &format!(
+                    "Aero {version} {}",
+                    tr(
+                        "уже установлена. Перезапустите Aero, когда будет удобно.",
+                        "is installed. Restart Aero when convenient."
+                    )
+                ),
+            ),
+            Status::Failed(error) => {
+                ui.colored_label(
+                    red_color(),
+                    format!(
+                        "{}: {error}",
+                        tr("Не удалось обновить Aero", "Could not update Aero")
+                    ),
+                );
             }
         }
     }
@@ -779,7 +894,12 @@ mod tests {
         render(&mut app, vec![key(Key::Comma, Modifiers::COMMAND)]);
         let output = render(&mut app, vec![]);
         let row = visible_label(&output, tr("Агенты", "Agents"));
-        for label in [tr("Скиллы", "Skills"), "MCP"] {
+        for label in [
+            tr("Скиллы", "Skills"),
+            "MCP",
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            tr("Обновления", "Updates"),
+        ] {
             assert!(
                 row.y_range()
                     .contains(visible_label(&output, label).center().y)
@@ -795,6 +915,33 @@ mod tests {
         assert!(app.settings_view.tab == Tab::Agents);
         render(&mut app, vec![key(Key::Escape, Modifiers::NONE)]);
         assert!(!app.settings_view.open);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn update_checks_can_be_disabled_from_compact_settings() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut app = Aero::with_state(&ctx, store.load().unwrap(), Some(store), None);
+        let render = render_settings(&ctx, vec2(680.0, 480.0) / 1.5);
+        render(&mut app, vec![key(Key::Comma, Modifiers::COMMAND)]);
+        let output = render(&mut app, vec![]);
+        visible_label(&output, tr("Обновления", "Updates"));
+        render(&mut app, vec![key(Key::Num5, Modifiers::COMMAND)]);
+        let output = render(&mut app, vec![]);
+        let checkbox = visible_label(
+            &output,
+            tr(
+                "Проверять и устанавливать обновления автоматически",
+                "Automatically check for and install updates",
+            ),
+        );
+        click(&render, &mut app, checkbox.center());
+        assert!(app.save_at.is_some());
+        app.persist();
+        let restored = app.store.as_ref().unwrap().load().unwrap();
+        assert!(!restored.settings.auto_update);
     }
 
     #[test]

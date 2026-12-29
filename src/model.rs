@@ -78,6 +78,7 @@ pub struct Settings {
     pub reply_size: f32,
     pub paragraph_gap: f32,
     pub custom_title: bool,
+    pub auto_update: bool,
     pub language: Language,
     pub accent: [u8; 3],
     pub zoom: f32,
@@ -99,6 +100,7 @@ impl Default for Settings {
             reply_size: 17.5,
             paragraph_gap: 12.0,
             custom_title: cfg!(windows),
+            auto_update: true,
             language: Language::Ru,
             accent: DEFAULT_ACCENT,
             zoom: 1.0,
@@ -853,7 +855,7 @@ impl Store {
         Ok(dir.data_local_dir().to_owned())
     }
 
-    fn open(dir: &Path) -> io::Result<Self> {
+    pub(crate) fn open(dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let lock = fs::OpenOptions::new()
             .write(true)
@@ -910,6 +912,16 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_workspaces_enable_updates_and_keep_an_explicit_opt_out() {
+        let mut state: State = serde_json::from_str(r#"{"settings":{"language":"en"}}"#).unwrap();
+        assert!(state.settings.auto_update);
+        state.settings.auto_update = false;
+        let restored: State = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(!restored.settings.auto_update);
+        assert!(restored.settings.language == Language::En);
+    }
 
     #[test]
     fn copyable_context_keeps_handoff_and_full_transcript_only() {

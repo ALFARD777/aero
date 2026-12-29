@@ -37,6 +37,8 @@
 
 The folder icon next to Search opens the project menu, including recently closed projects. To hide a project without deleting its chats, right-click its name and choose **Close project**. You can reopen it from the menu even after restarting Aero.
 
+Installed and portable builds automatically update from stable GitHub releases. Updates take effect the next time you open Aero. To turn off update checks, open **Settings → Updates** (`Ctrl+,` then `Ctrl+5`).
+
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+O` | Open a project folder |
@@ -77,6 +79,8 @@ After building the release executable, compile `installer\Aero.iss` with [Inno S
 ```
 
 The installer, `Aero-*-windows-x64-setup.exe`, appears in `target\installer`. Uninstalling Aero from Windows Settings does not remove local chat history or settings.
+
+For automatic updates, publish a stable GitHub release tagged `v<version>` matching `Cargo.toml`. Attach `Aero-<version>-windows-x64-portable.zip` with the release `aero.exe` at the archive root. Aero requires the SHA-256 digest GitHub publishes for the asset.
 
 ## Local data
 

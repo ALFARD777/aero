@@ -1,6 +1,6 @@
 [package]
 name = "aero"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [build-dependencies]
@@ -33,6 +33,7 @@ vt100 = "0.16"
 [target.'cfg(windows)'.dependencies]
 getrandom = "0.3"
 http-auth = { version = "0.1", default-features = false }
+semver = "1"
 sha2 = "0.10"
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 windows = { version = "0.61", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_WinRT"] }

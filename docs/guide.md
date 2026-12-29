@@ -4,13 +4,17 @@
 
 ## Settings
 
-Press `Ctrl+,` to open Settings. Use `Ctrl+1` for **Appearance**, `Ctrl+2` for **Agents**, `Ctrl+3` for **Skills**, and `Ctrl+4` for **MCP**. In a narrow window the sections move above the page. `Esc` dismisses an open menu or deletion prompt first, then returns to your chats.
+Press `Ctrl+,` to open Settings. Use `Ctrl+1` for **Appearance**, `Ctrl+2` for **Agents**, `Ctrl+3` for **Skills**, `Ctrl+4` for **MCP**, and `Ctrl+5` for **Updates**. In a narrow window the sections move above the page. `Esc` dismisses an open menu or deletion prompt first, then returns to your chats.
 
 In **Appearance**, choose a theme by its preview. Select a color swatch or open the hex value to pick a custom color or paste `#RRGGBB`. Aero adjusts the displayed accent for contrast without changing the color you entered. The sample reply updates as you change the font, size, and paragraph spacing. Language, title bar, and zoom controls are below the preview. Changes apply immediately.
 
 Use `Ctrl++` and `Ctrl+-` in Settings to change zoom in 10% steps, or `Ctrl+0` to restore 100%. Agent profiles and MCP servers have explicit Save buttons; `Ctrl+Enter` also saves a completed form.
 
 In **Skills → Add skill**, choose a folder, a `SKILL.md` file, or a public GitHub link. Choose the whole folder to include templates and scripts. All agents share this library. Once you have six or more skills, use the search field to filter them by name or description.
+
+In **Updates**, clear **Automatically check for and install updates** to stop automatic checks and downloads. By default, Windows x64 release builds check [GitHub Releases](https://github.com/ALFARD777/aero/releases/latest) at startup and every six hours. Updates take effect the next time you open Aero.
+
+Both installed and portable copies verify the portable archive's SHA-256 against GitHub and replace only `aero.exe`, keeping the previous version as `aero.exe.aero-previous`. If an update fails, check **Updates** for details and make sure the folder containing `aero.exe` is writable.
 
 ## Agent profiles and sign-in
 
@@ -86,6 +90,7 @@ On Windows, **Settings → MCP → Connect Figma** installs the `figma@awesome-c
 - In the chat list, a spinner means the agent is working. A yellow exclamation mark means the agent needs sign-in or permission. A dot marks an unread reply and appears only if neither of the other indicators is present. Opening the chat in the active Aero window marks it as read.
 - On Windows, **Background process running** appears above the composer if a new process from the agent's process group, such as `npm run dev`, keeps running after the reply. The notice disappears when the processes exit or the agent disconnects. You can still send messages while it is visible.
 - When the last agent or subagent finishes successfully and no requests are queued, Windows shows an **All agents have finished** notification from Aero and plays a distinct sound, even if the Aero window is active.
+- In-app notifications show what happened and which chat it relates to. Use the action on a notification to open another chat, or close it with **×**. Notifications stay visible while you hover over them or focus one of their buttons.
 - The flame button beside Send stays in its selected state when you switch chats or restart Aero. It takes effect immediately in the current chat and on the next request in other chats. When offered, Aero automatically selects a one-time permission. It cancels the request if only permanent permission is available. The agent still controls its sandbox and sign-in settings.
 
 ### Sending messages and attachments
@@ -99,12 +104,13 @@ On Windows, **Settings → MCP → Connect Figma** installs the `figma@awesome-c
 
 ### Organizing chats
 
-- Pin frequent chats from their context menu. History groups chats by date. To try a different prompt without losing the original conversation, hover over a sent message and edit it in a new branch. Reattach any files before sending.
+- **Chats** groups active chats by project, with pinned chats first and the most recently updated chats at the top of each group. Pin a chat from its context menu. To try a different prompt without losing the original conversation, hover over a sent message and edit it in a new branch. Reattach any files before sending.
 
 - The first chat in a new project uses the most recently used agent. A new chat in the same project keeps the previous chat's model if the agent still supports it. This also applies when starting a new chat with a summary.
 - Aero removes a new empty chat when you switch away from it. Creating a new chat also removes previous empty chats in that project. Chats with drafts, attachments, or conversation history are kept.
-- To archive a chat, hover over it and select the archive icon, choose **Archive chat** from the context menu, or press `Shift+Backspace` while the row is focused. Archiving hides the chat but keeps its conversation, session, and draft. You cannot archive a chat while its agent is working.
-- Press `Ctrl+B` to switch between the full sidebar and a narrow toolbar. Select **History** or press `Ctrl+G` to see all chats. Select an archived chat to restore and open it. To search archived chats, use the history view.
+- To archive a chat, hover over it and select the archive icon, choose **Archive chat** from the context menu, or press `Shift+Backspace` while the row is focused. Archiving hides the chat but keeps its conversation, session, and draft. You cannot archive a chat while its agent is working. To undo an archive, choose **Restore chat** in the notification.
+- Press `Ctrl+B` to switch between the full sidebar and a narrow toolbar. Select **History** or press `Ctrl+G` to see chats from all open projects and standalone chats in one list, newest first, grouped by date. Choose **Archive** to see only archived chats. Select an archived chat to restore and open it.
+- The sidebar search (`Ctrl+F`) matches chat titles, project names, messages, and attachment names in the current tab. Switch to **History → All chats** to search active and archived chats together.
 - Select the chat title to rename or archive the chat or copy its context. Groups of three or more consecutive completed tool calls collapse into a single row. Expand it to inspect individual actions.
 - An expanded project with no active chats shows **No active chats**. The **No project** group is hidden from the normal list when it has no active chats. Archived chats are still available in history.
 - Aero shows a temporary title from the first message, then asks a lightweight model from the same agent for a short title. It sends the start of the first message, or the first attachment's name if there is no text, in a separate session. It does not send attachment contents. If a lightweight model is unavailable or title generation fails, the temporary title stays. Use the chat's context menu to rename or delete it.

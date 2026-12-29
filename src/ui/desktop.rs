@@ -3,9 +3,16 @@ use crate::{
     locale::tr,
     model::{Item, Role},
 };
-use eframe::egui::{self, Align, Context, Key, Layout, Sense, ViewportCommand as Window, vec2};
-use std::time::{Duration, Instant};
+use eframe::egui::{
+    self, Align, Context, FontFamily, Key, Layout, RichText, Sense, ViewportCommand as Window, vec2,
+};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
+
+const TITLE_BAR_HEIGHT: f32 = 40.0;
 
 #[derive(Default)]
 pub(super) struct Desktop {
@@ -16,7 +23,7 @@ pub(super) struct Desktop {
     cursor: usize,
     entries: Option<Vec<(String, Action)>>,
     pub(super) history_matches: std::collections::HashMap<Uuid, bool>,
-    toast: Option<(String, Instant)>,
+    toasts: VecDeque<Toast>,
     custom: Option<bool>,
 }
 
@@ -35,8 +42,147 @@ impl Desktop {
         self.focus = true;
     }
 
-    pub fn toast(&mut self, text: String) {
-        self.toast = Some((text, Instant::now()));
+    pub(super) fn toast(&mut self, notice: Notice, detail: String, target: Option<(Uuid, Uuid)>) {
+        self.toasts
+            .retain(|toast| toast.notice != notice || toast.target != target);
+        if self.toasts.len() == 3 {
+            self.toasts.pop_front();
+        }
+        self.toasts.push_back(Toast {
+            id: Uuid::new_v4(),
+            notice,
+            detail,
+            target,
+            expires: Instant::now()
+                + Duration::from_secs(if notice == Notice::NeedsInput { 12 } else { 7 }),
+            paused: None,
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Notice {
+    NeedsInput,
+    Finished,
+    AllDone,
+    Archived,
+    Updated,
+}
+
+impl Notice {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::NeedsInput => tr("Требуется ваше решение", "Your input is needed"),
+            Self::Finished => tr("Агент завершил работу", "The agent has finished"),
+            Self::AllDone => tr("Все агенты завершили работу", "All agents have finished"),
+            Self::Archived => tr("Чат в архиве", "Chat archived"),
+            Self::Updated => tr("Обновление готово", "Update ready"),
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::NeedsInput => Icon::Alert,
+            Self::Archived => Icon::Archive,
+            Self::Updated => Icon::Refresh,
+            Self::Finished | Self::AllDone => Icon::Check,
+        }
+    }
+}
+
+struct Toast {
+    id: Uuid,
+    notice: Notice,
+    detail: String,
+    target: Option<(Uuid, Uuid)>,
+    expires: Instant,
+    paused: Option<Instant>,
+}
+
+impl Toast {
+    fn hold(&mut self, now: Instant, engaged: bool) {
+        if engaged {
+            self.paused.get_or_insert(now);
+        } else if let Some(since) = self.paused.take() {
+            self.expires += now - since;
+        }
+    }
+
+    fn card(
+        &self,
+        ui: &mut egui::Ui,
+        actionable: bool,
+    ) -> (egui::Response, Option<egui::Response>, bool) {
+        let card = egui::Frame::new()
+            .fill(well_color())
+            .corner_radius(12)
+            .shadow(ui.visuals().popup_shadow)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 8, side_color());
+                    let color = if self.notice == Notice::NeedsInput {
+                        warning_color()
+                    } else {
+                        mint()
+                    };
+                    glyph(ui, self.notice.icon(), rect.center(), 17.0, color);
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        let close = icon(
+                            ui,
+                            Icon::Close,
+                            tr("Закрыть уведомление", "Dismiss notification"),
+                            28.0,
+                        );
+                        let action = ui
+                            .with_layout(Layout::top_down(Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        semibold(self.notice.title())
+                                            .size(14.0)
+                                            .color(text_color()),
+                                    )
+                                    .wrap(),
+                                );
+                                let mut body = egui::text::LayoutJob::simple(
+                                    self.detail.clone(),
+                                    egui::FontId::proportional(13.0),
+                                    quiet_color(),
+                                    ui.available_width(),
+                                );
+                                body.wrap.max_rows = 2;
+                                let body = ui.painter().layout_job(body);
+                                let elided = body.elided;
+                                let response = ui.label(body);
+                                if elided {
+                                    response.on_hover_text(&self.detail);
+                                }
+                                actionable.then(|| {
+                                    let label = if self.notice == Notice::Archived {
+                                        tr("Восстановить чат", "Restore chat")
+                                    } else {
+                                        tr("Перейти к чату", "Go to chat")
+                                    };
+                                    ui.add(
+                                        egui::Button::new(RichText::new(label).color(mint()))
+                                            .small()
+                                            .min_size(vec2(0.0, 28.0))
+                                            .frame_when_inactive(false),
+                                    )
+                                })
+                            })
+                            .inner;
+                        (close, action)
+                    })
+                    .inner
+                })
+                .inner
+            });
+        let (close, action) = card.inner;
+        (close, action, card.response.contains_pointer())
     }
 }
 
@@ -124,6 +270,59 @@ fn find_wraps_to_offscreen_result_and_refreshes_after_new_messages() {
     assert_eq!(app.transcript_layout.jump, Some((id, 100)));
 }
 
+#[test]
+fn archiving_offers_restore_even_when_a_newer_notification_arrives() {
+    let ctx = Context::default();
+    let mut app = Aero::with_state(&ctx, Default::default(), None, None);
+    app.apply(Command::NewStandalone);
+    let project = app.state.active_project.unwrap();
+    let id = app.state.selected.unwrap();
+    app.chat_mut(id).unwrap().title = "Archived preview".into();
+    app.apply(Command::Archive(project, id));
+    app.desktop
+        .toast(Notice::Updated, "Aero preview update".into(), None);
+    let render = |app: &mut Aero, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(680.0, 480.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.overlays(ctx),
+        )
+    };
+    render(&mut app, Vec::new());
+    let visible = render(&mut app, Vec::new());
+    let position = |label: &str| {
+        visible.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+    };
+    assert!(position("Aero preview update").is_some());
+    assert!(position("Archived preview").is_some());
+    let pos = position(tr("Восстановить чат", "Restore chat")).expect("archive action is visible");
+    render(&mut app, vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        render(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    assert_eq!(app.state.selected, Some(id));
+    assert!(!app.chat_mut(id).unwrap().archived);
+}
+
 impl Aero {
     pub(super) fn title_bar(&mut self, ctx: &Context) {
         let custom = self.state.settings.custom_title;
@@ -133,106 +332,71 @@ impl Aero {
         }
         if custom || !self.settings_view.open {
             egui::TopBottomPanel::top("workspace-bar")
-                .exact_height(38.0)
+                .exact_height(TITLE_BAR_HEIGHT)
+                .show_separator_line(false)
                 .frame(
                     egui::Frame::new()
                         .fill(side_color())
-                        .inner_margin(egui::Margin::symmetric(10, 3)),
+                        .inner_margin(egui::Margin::symmetric(12, 4)),
                 )
                 .show(ctx, |ui| {
                     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    let drag =
-                        ui.interact(ui.max_rect(), ui.id().with("drag"), Sense::click_and_drag());
                     if custom {
+                        let drag = ui.interact(
+                            ui.max_rect(),
+                            ui.id().with("drag"),
+                            Sense::click_and_drag(),
+                        );
                         if drag.double_clicked() {
                             ctx.send_viewport_cmd(Window::Maximized(!maximized));
                         } else if drag.drag_started_by(egui::PointerButton::Primary) {
                             ctx.send_viewport_cmd(Window::StartDrag);
                         }
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if custom {
-                            if icon(ui, Icon::Close, tr("Закрыть", "Close"), 32.0).clicked()
-                            {
-                                ctx.send_viewport_cmd(Window::Close);
+                    let center = ui.max_rect().center();
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), TITLE_BAR_HEIGHT - 8.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if custom {
+                                let (mark, _) =
+                                    ui.allocate_exact_size(vec2(24.0, 28.0), Sense::hover());
+                                glyph(ui, Icon::Aero, mark.center(), 18.0, mint());
+                                ui.label(
+                                    RichText::new("Aero")
+                                        .family(FontFamily::Name("display".into()))
+                                        .size(22.0)
+                                        .color(text_color()),
+                                );
+                                ui.add_space(8.0);
                             }
-                            if icon(
-                                ui,
-                                if maximized {
-                                    Icon::Restore
-                                } else {
-                                    Icon::Maximize
-                                },
-                                tr("Изменить размер окна", "Toggle maximize"),
-                                32.0,
-                            )
-                            .clicked()
-                            {
-                                ctx.send_viewport_cmd(Window::Maximized(!maximized));
-                            }
-                            if icon(ui, Icon::Minus, tr("Свернуть окно", "Minimize"), 32.0)
+                            if !self.settings_view.open
+                                && icon(
+                                    ui,
+                                    Icon::Sidebar,
+                                    if self.sidebar {
+                                        tr("Свернуть панель (Ctrl+B)", "Collapse sidebar (Ctrl+B)")
+                                    } else {
+                                        tr("Развернуть панель (Ctrl+B)", "Expand sidebar (Ctrl+B)")
+                                    },
+                                    32.0,
+                                )
                                 .clicked()
                             {
-                                ctx.send_viewport_cmd(Window::Minimized(true));
+                                self.sidebar = !self.sidebar;
                             }
-                            ui.separator();
-                        }
-                        if self.settings_view.open {
-                            return;
-                        }
-                        if icon_toggle(
-                            ui,
-                            Icon::Terminal,
-                            tr("Терминал (Ctrl+`)", "Terminal (Ctrl+`)"),
-                            32.0,
-                            self.terminal.open,
-                        )
-                        .clicked()
-                        {
-                            self.terminal.open = !self.terminal.open;
-                        }
-                        if icon_toggle(
-                            ui,
-                            Icon::Files,
-                            tr(
-                                "Файлы проекта (Ctrl+Shift+E)",
-                                "Project files (Ctrl+Shift+E)",
-                            ),
-                            32.0,
-                            self.files.open,
-                        )
-                        .clicked()
-                        {
-                            self.files.open = !self.files.open;
-                            self.git_view.open = false;
-                        }
-                        if self.state.selected.is_some()
-                            && icon(
-                                ui,
-                                Icon::Search,
-                                tr("Найти в чате (Ctrl+Shift+F)", "Find in chat (Ctrl+Shift+F)"),
-                                32.0,
-                            )
-                            .clicked()
-                        {
-                            self.desktop.open(true);
-                        }
-                        let width = (ui.available_width() - 70.0).clamp(80.0, 300.0);
-                        let mut center = ui.max_rect().center();
-                        center.x = center.x.min(ui.cursor().right() - width / 2.0);
-                        let rect = egui::Rect::from_center_size(center, vec2(width, 28.0));
-                        let label = tr("Команды", "Commands");
-                        if ui
-                            .put(
-                                rect,
-                                egui::Button::new(format!("{label}     Ctrl K")).truncate(),
-                            )
-                            .clicked()
-                        {
-                            self.desktop.open(false);
-                        }
-                    });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if custom {
+                                    self.window_controls(ui, maximized);
+                                    ui.add_space(6.0);
+                                }
+                                if !self.settings_view.open {
+                                    self.workspace_controls(ui, center.x);
+                                }
+                            });
+                        },
+                    );
                 });
         }
         if custom && !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
@@ -240,36 +404,96 @@ impl Aero {
         }
     }
 
+    fn window_controls(&self, ui: &mut egui::Ui, maximized: bool) {
+        if icon(ui, Icon::Close, tr("Закрыть окно", "Close window"), 32.0).clicked() {
+            ui.ctx().send_viewport_cmd(Window::Close);
+        }
+        let (kind, label) = if maximized {
+            (
+                Icon::Restore,
+                tr("Восстановить размер окна", "Restore window"),
+            )
+        } else {
+            (Icon::Maximize, tr("Развернуть окно", "Maximize window"))
+        };
+        if icon(ui, kind, label, 32.0).clicked() {
+            ui.ctx().send_viewport_cmd(Window::Maximized(!maximized));
+        }
+        if icon(ui, Icon::Minus, tr("Свернуть окно", "Minimize"), 32.0).clicked() {
+            ui.ctx().send_viewport_cmd(Window::Minimized(true));
+        }
+    }
+
+    fn workspace_controls(&mut self, ui: &mut egui::Ui, center_x: f32) {
+        if icon_toggle(
+            ui,
+            Icon::Terminal,
+            tr("Терминал (Ctrl+`)", "Terminal (Ctrl+`)"),
+            32.0,
+            self.terminal.open,
+        )
+        .clicked()
+        {
+            self.terminal.open = !self.terminal.open;
+        }
+        if icon_toggle(
+            ui,
+            Icon::Files,
+            tr(
+                "Файлы проекта (Ctrl+Shift+E)",
+                "Project files (Ctrl+Shift+E)",
+            ),
+            32.0,
+            self.files.open,
+        )
+        .clicked()
+        {
+            self.files.open = !self.files.open;
+            self.git_view.open = false;
+        }
+        if self.state.selected.is_some()
+            && icon(
+                ui,
+                Icon::Search,
+                tr("Найти в чате (Ctrl+Shift+F)", "Find in chat (Ctrl+Shift+F)"),
+                32.0,
+            )
+            .clicked()
+        {
+            self.desktop.open(true);
+        }
+        let available = ui.available_rect_before_wrap();
+        let width = available.width().min(236.0);
+        let label = tr("Команды и чаты (Ctrl+K)", "Commands and chats (Ctrl+K)");
+        let response = if width >= 112.0 {
+            let x = center_x
+                .max(available.left() + width / 2.0)
+                .min(available.right() - width / 2.0);
+            let rect = egui::Rect::from_center_size(
+                egui::pos2(x, available.center().y),
+                vec2(width, 30.0),
+            );
+            ui.put(
+                rect,
+                egui::Button::new(semibold(tr("Команды   Ctrl+K", "Commands   Ctrl+K")).size(13.0))
+                    .small()
+                    .min_size(vec2(0.0, 30.0))
+                    .truncate(),
+            )
+            .on_hover_text(label)
+        } else {
+            icon(ui, Icon::Command, label, 32.0)
+        };
+        if response.clicked() {
+            self.desktop.open(false);
+        }
+    }
+
     pub(super) fn overlays(&mut self, ctx: &Context) {
         if self.desktop.palette || self.desktop.find {
             self.command_list(ctx);
-        }
-        if let Some((message, start)) = &self.desktop.toast {
-            let age = start.elapsed().as_secs_f32();
-            if age >= 3.0 {
-                self.desktop.toast = None;
-            } else {
-                egui::Area::new("toast".into())
-                    .interactable(false)
-                    .order(egui::Order::Tooltip)
-                    .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -18.0])
-                    .show(ctx, |ui| {
-                        ui.set_max_width(330.0);
-                        if ui.style().animation_time > 0.0 {
-                            ui.set_opacity((age.min(3.0 - age) / 0.16).min(1.0));
-                        }
-                        egui::Frame::popup(ui.style())
-                            .inner_margin(12)
-                            .show(ui, |ui| {
-                                ui.add(egui::Label::new(message).truncate());
-                            });
-                    });
-                ctx.request_repaint_after(Duration::from_millis(if age < 0.16 || age > 2.8 {
-                    16
-                } else {
-                    100
-                }));
-            }
+        } else if self.dialog.is_none() {
+            self.show_toasts(ctx);
         }
         if ctx.input(|i| !i.raw.hovered_files.is_empty())
             && self.state.selected.is_some()
@@ -281,6 +505,75 @@ impl Aero {
             painter.rect_filled(rect, 18, base_color().gamma_multiply(0.9));
             painter.rect_stroke(rect, 18, (2.0, mint()), egui::StrokeKind::Inside);
             glyph_for_drop(&painter, rect.center());
+        }
+    }
+
+    fn show_toasts(&mut self, ctx: &Context) {
+        let now = Instant::now();
+        self.desktop.toasts.retain(|toast| {
+            (toast.paused.is_some() || now < toast.expires)
+                && toast.target.is_none_or(|(project, id)| {
+                    self.state
+                        .chat_groups()
+                        .find(|group| group.id == project)
+                        .is_some_and(|group| {
+                            group.chats.iter().any(|chat| {
+                                chat.id == id && (toast.notice != Notice::Archived || chat.archived)
+                            })
+                        })
+                })
+        });
+        if self.desktop.toasts.is_empty() {
+            return;
+        }
+        let mut dismissed = None;
+        let mut opened = None;
+        let in_settings = self.settings_view.open;
+        let selected = self.state.selected;
+        let top = if in_settings { 12.0 } else { 64.0 }
+            + if !in_settings || self.state.settings.custom_title {
+                TITLE_BAR_HEIGHT
+            } else {
+                0.0
+            };
+        egui::Area::new("toasts".into())
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_TOP, [-16.0, top])
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 32.0).clamp(1.0, 328.0));
+                for toast in self.desktop.toasts.iter_mut().rev() {
+                    ui.push_id(toast.id, |ui| {
+                        let target = toast
+                            .target
+                            .filter(|&(_, id)| in_settings || selected != Some(id));
+                        let (close, action, hover) = toast.card(ui, target.is_some());
+                        toast.hold(
+                            now,
+                            hover
+                                || close.has_focus()
+                                || action.as_ref().is_some_and(egui::Response::has_focus),
+                        );
+                        if action.is_some_and(|response| response.clicked()) {
+                            opened = target;
+                            dismissed = Some(toast.id);
+                        } else if close.clicked() {
+                            dismissed = Some(toast.id);
+                        }
+                    });
+                }
+            });
+        self.desktop.toasts.retain(|toast| {
+            if toast.paused.is_none() {
+                ctx.request_repaint_after(toast.expires.saturating_duration_since(now));
+            }
+            Some(toast.id) != dismissed
+        });
+        if let Some((project, id)) = opened {
+            if in_settings {
+                self.close_settings();
+            }
+            self.apply(Command::Select(project, id));
+            ctx.request_repaint();
         }
     }
 
@@ -481,11 +774,7 @@ impl Aero {
                 self.sidebar = true;
                 self.history_open = true;
             }
-            Some(Action::Search) => {
-                self.sidebar = true;
-                self.search_open = true;
-                self.search_focus = true;
-            }
+            Some(Action::Search) => self.focus_sidebar_search(),
             Some(Action::Find) => self.desktop.open(true),
             Some(Action::Jump(id, index)) => self.transcript_layout.jump = Some((id, index)),
             None => {}
