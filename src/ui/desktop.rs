@@ -22,15 +22,14 @@ pub(super) struct Desktop {
     query: String,
     cursor: usize,
     entries: Option<Vec<(String, Action)>>,
-    pub(super) history_matches: std::collections::HashMap<Uuid, bool>,
+    pub(super) history_matches: std::collections::HashMap<Uuid, HistoryMatch>,
     toasts: VecDeque<Toast>,
     custom: Option<bool>,
 }
 
 impl Desktop {
-    pub(super) fn invalidate_search(&mut self) {
+    pub(super) fn invalidate_commands(&mut self) {
         self.entries = None;
-        self.history_matches.clear();
     }
 
     pub fn open(&mut self, find: bool) {
@@ -594,6 +593,10 @@ impl Aero {
                     tr("Открыть папку", "Open folder").into(),
                     Action::Run(Command::Open),
                 ),
+                (
+                    tr("Новая папка для проектов", "New folder for projects").into(),
+                    Action::Run(Command::NewFolder(None)),
+                ),
                 (tr("Файлы проекта", "Project files").into(), Action::Files),
                 (tr("Терминал", "Terminal").into(), Action::Terminal),
                 (tr("Изменения Git", "Git changes").into(), Action::Git),
@@ -616,6 +619,7 @@ impl Aero {
             }
         }
         for project in self.state.chat_groups() {
+            let label = self.state.group_label(project);
             for chat in &project.chats {
                 if find && Some(chat.id) == self.state.selected && !query.is_empty() {
                     for (index, item) in chat.items.iter().enumerate() {
@@ -636,11 +640,7 @@ impl Aero {
                     }
                 } else if !find && !chat.archived {
                     entries.push((
-                        format!(
-                            "{} · {}",
-                            self.state.group_name(project),
-                            chat.display_title()
-                        ),
+                        format!("{label} · {}", chat.display_title()),
                         Action::Run(Command::Select(project.id, chat.id)),
                     ));
                 }

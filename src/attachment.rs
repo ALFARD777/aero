@@ -259,7 +259,7 @@ fn directory_preview(path: &Path) -> io::Result<String> {
     Ok(names.join("\n"))
 }
 
-fn make_preview(bytes: &[u8]) -> Option<String> {
+pub(crate) fn make_preview(bytes: &[u8]) -> Option<String> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;

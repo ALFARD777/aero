@@ -1,4 +1,7 @@
-use super::{AccountQuota, Aero, Command, Draft, Runtime, chrome::*};
+use super::{
+    AccountQuota, Aero, Command, Draft, Runtime, chrome::*,
+    menu::{self, Placement},
+};
 use crate::{
     acp::{self, Action},
     attachment::{Attachment, AttachmentMode, Prompt, inline_files},
@@ -28,8 +31,23 @@ pub(super) struct TranscriptLayout {
     edit: Option<usize>,
     gap: Option<f32>,
     geometry: Option<(Uuid, f32, f32)>,
-    messages: Vec<Option<(Role, usize, egui::Vec2)>>,
+    messages: Vec<Option<MeasuredRow>>,
     current_prompt: Option<(Uuid, usize)>,
+}
+
+impl TranscriptLayout {
+    pub(super) fn invalidate(&mut self, id: Uuid) {
+        if self.geometry.is_some_and(|(chat, ..)| chat == id) {
+            *self = Self::default();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MeasuredRow {
+    text: Option<(Role, usize)>,
+    end: usize,
+    size: egui::Vec2,
 }
 
 enum ComposerAction {
@@ -53,7 +71,24 @@ impl QueueEdit {
 }
 
 impl Aero {
+    pub(super) fn fill_composer(&mut self, text: String) {
+        if let Some(id) = self.state.selected {
+            let draft = self.drafts.entry(id).or_default();
+            draft.prompt.text = text;
+            draft.editor = None;
+            let record = draft.record();
+            if let Some(chat) = self.chat_mut(id) {
+                chat.draft = record;
+            }
+            self.changed();
+        } else {
+            self.start_message = text;
+        }
+        self.focus_input = true;
+    }
+
     pub(super) fn conversation(&mut self, ui: &mut Ui) {
+        self.dictation.bind(self.state.selected);
         let ctx = ui.ctx().clone();
         let selected = self.state.chat_groups().find_map(|project| {
             let chat = project
@@ -114,20 +149,12 @@ impl Aero {
                 if fresh {
                     let height = ui.cursor().top() - top;
                     let space = ((available.height() - height - 128.0) * 0.5).max(0.0);
-                    if space >= 64.0 && self.drafts.get(&id).is_some_and(|draft| {
+                    if space >= 64.0 && !self.dictation.active() && self.drafts.get(&id).is_some_and(|draft| {
                         draft.prompt.is_empty() && draft.unavailable.is_empty()
                     }) {
                         ui.add_space(6.0);
                         if let Some(prompt) = starters(ui) {
-                            let draft = self.drafts.get_mut(&id).unwrap();
-                            draft.prompt.text = prompt.to_owned();
-                            draft.editor = None;
-                            let record = draft.record();
-                            if let Some(chat) = self.chat_mut(id) {
-                                chat.draft = record;
-                            }
-                            self.changed();
-                            self.focus_input = true;
+                            self.fill_composer(prompt.to_owned());
                         }
                     }
                     ui.add_space((space - (ui.cursor().top() - top - height)).max(0.0));
@@ -190,6 +217,11 @@ impl Aero {
                 welcome(ui);
                 ui.add_space(18.0);
                 composer_frame().show(ui, |ui| {
+                    if self.dictation.active() {
+                        self.dictation.show(ui, 96.0, None, &mut self.focus_input);
+                        return;
+                    }
+                    self.dictation.show_error(ui);
                     let response = egui::ScrollArea::vertical().max_height(96.0).show(ui, |ui| {
                         ui.add(egui::TextEdit::multiline(&mut self.start_message)
                             .desired_width(f32::INFINITY)
@@ -201,15 +233,19 @@ impl Aero {
                     }).inner;
                     if std::mem::take(&mut self.focus_input) {
                         response.request_focus();
+                        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+                            state.cursor.set_char_range(Some(CCursorRange::one(
+                                CCursor::new(self.start_message.chars().count()),
+                            )));
+                            state.store(ui.ctx(), response.id);
+                        }
                     }
                     ui.horizontal(|ui| {
                         open = icon(ui, Icon::Open, tr("Открыть папку", "Open folder"), CONTROL_HEIGHT).clicked();
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let ready = !self.start_message.trim().is_empty();
-                            let clicked = send_button(ui, false, ready, tr("Отправить", "Send")).clicked();
-                            send = ready && (clicked || (response.has_focus() && ui.input(|i| {
-                                i.key_pressed(Key::Enter) && (i.modifiers.is_none() || i.modifiers.matches_exact(Modifiers::COMMAND))
-                            })));
+                            let clicked = self.dictation.submit_button(ui, !ready, ready, tr("Отправить", "Send"));
+                            send = ready && (clicked || (response.has_focus() && submit_pressed(ui)));
                             if ui.available_width() >= 240.0 {
                                 ui.add_sized([150.0, 28.0], egui::Label::new(semibold(&agent).size(13.0).color(quiet_color())).truncate().halign(Align::Max));
                             }
@@ -220,9 +256,8 @@ impl Aero {
                     });
                 });
                 ui.add_space(8.0);
-                if self.start_message.is_empty() && let Some(prompt) = starters(ui) {
-                    self.start_message = prompt.to_owned();
-                    self.focus_input = true;
+                if !self.dictation.active() && self.start_message.is_empty() && let Some(prompt) = starters(ui) {
+                    self.fill_composer(prompt.to_owned());
                 }
             });
         });
@@ -261,22 +296,22 @@ impl Aero {
                                 let button = toolbar_style(ui, |ui| {
                                     ui.add(Button::new(tr("Контекст", "Context")).frame_when_inactive(false))
                                 });
-                                egui::Popup::menu(&button).show(|ui| {
+                                menu::show(&button, Placement::Below, 344.0, |menu| {
                                     if let Some(chat) = self
                                         .state
                                         .chat_groups()
                                         .flat_map(|project| &project.chats)
                                         .find(|chat| chat.id == id)
                                     {
-                                        context_menu(ui, chat, self.runtime.get(&id));
-                                        ui.separator();
                                         let runtime = self.runtime.get(&id);
+                                        menu.inset(|ui| context_menu(ui, chat, runtime));
+                                        menu.separator();
                                         let available = chat.can_compact()
                                             && runtime.is_none_or(|runtime| runtime.can_compact());
-                                        if ui
+                                        if menu
                                             .add_enabled(
                                                 available,
-                                                Button::new(tr("Сжать контекст", "Compact context")),
+                                                menu::action(Icon::Compact, tr("Сжать контекст", "Compact context")),
                                             )
                                             .on_hover_text(tr(
                                                 "Продолжить в новой сессии агента с кратким контекстом. Переписка останется в чате.",
@@ -290,24 +325,24 @@ impl Aero {
                                             .clicked()
                                         {
                                             command = Some(Command::Compact(id));
-                                            ui.close();
                                         }
-                                        let idle = self
-                                            .runtime
-                                            .get(&id)
-                                            .is_none_or(|runtime| !runtime.busy());
-                                        if ui
+                                        let idle = runtime.is_none_or(|runtime| !runtime.busy());
+                                        if menu
                                             .add_enabled(
                                                 idle && chat.can_fork(),
-                                                Button::new(tr(
+                                                menu::action(Icon::Branches, tr(
                                                     "Новый чат с кратким контекстом",
                                                     "New chat with a summary",
                                                 )),
                                             )
+                                            .on_disabled_hover_text(if idle {
+                                                tr("Сначала отправьте сообщение в чат.", "Send a message in this chat first.")
+                                            } else {
+                                                tr("Дождитесь завершения работы агента.", "Wait for the agent to finish.")
+                                            })
                                             .clicked()
                                         {
                                             command = Some(Command::Fork(project, id));
-                                            ui.close();
                                         }
                                     }
                                 });
@@ -346,7 +381,8 @@ impl Aero {
         }
         let (rect, response) = ui.allocate_exact_size(vec2(width.min(420.0), 42.0), Sense::click());
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if response.hovered() || response.has_focus() {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), title));
+        if response.hovered() || response.has_focus() || popup_open(&response) {
             ui.painter().rect_filled(rect, 8, well_color());
         }
         let label = |text: RichText, y, size| {
@@ -360,34 +396,10 @@ impl Aero {
         label(RichText::new(name).color(quiet_color()), 2.0, 11.5);
         let right = label(semibold(title).color(text_color()), 18.0, 15.0);
         popup_chevron(ui, &response, egui::pos2(right + 12.0, rect.top() + 28.0), quiet_color(), popup_open(&response));
-        let mut command = None;
-        egui::Popup::menu(&response).show(|ui| {
-            ui.set_min_width(185.0);
-            ui.label(semibold(title));
-            ui.separator();
-            if ui.button(tr("Переименовать", "Rename")).clicked() {
-                command = Some(Command::Rename(id, title.to_owned()));
-            }
-            if let Some(chat) = self.state.chat_groups().flat_map(|g| &g.chats).find(|c| c.id == id)
-                && ui.button(if chat.pinned { tr("Открепить", "Unpin") } else { tr("Закрепить", "Pin") }).clicked()
-            {
-                command = Some(Command::Pin(id));
-            }
-            if let Some(chat) = self.state.chat_groups().flat_map(|g| &g.chats).find(|c| c.id == id)
-                && ui.add_enabled(chat.has_context(), Button::new(tr("Копировать контекст", "Copy context"))).clicked()
-            {
-                ui.ctx().copy_text(chat.copyable_context());
-                ui.close();
-            }
-            if ui.add_enabled(!self.runtime.get(&id).is_some_and(Runtime::blocks_archive),
-                Button::new(tr("Архивировать чат", "Archive chat"))).clicked() {
-                command = Some(Command::Archive(project, id));
-            }
-            if command.is_some() {
-                ui.close();
-            }
-        });
-        command
+        menu::show(&response, Placement::Below, 264.0, |menu| {
+            let chat = self.state.chat_groups().flat_map(|g| &g.chats).find(|c| c.id == id)?;
+            self.chat_actions(menu, project, chat, false)
+        }).flatten()
     }
 
     fn composer(
@@ -474,24 +486,26 @@ impl Aero {
             if !runtime.queued_prompts.is_empty() {
                 queue_action = message_queue(ui, runtime, pane_height);
             }
+            let input_height = (pane_height * 0.33).clamp(60.0, 168.0);
+            if self.dictation.active() {
+                composer_frame().show(ui, |ui| {
+                    self.dictation.show(ui, input_height, Some(runtime), &mut self.focus_input);
+                });
+                return;
+            }
             let mut frame = composer_frame().begin(ui);
             {
                 let ui = &mut frame.content_ui;
+                self.dictation.show_error(ui);
                 {
                     let editor = draft.editor.get_or_insert_with(|| InlineEditor::new(&draft.prompt));
                     let mut output = egui::ScrollArea::vertical()
                         .id_salt("draft")
-                        .max_height((pane_height * 0.33).clamp(60.0, 168.0))
+                        .max_height(input_height)
                         .show(ui, |ui| editor.show(ui, std::mem::take(&mut self.focus_input)))
                         .inner;
                     let focused = output.response.has_focus();
-                    let enter = focused && !self.desktop.palette && !self.desktop.find
-                        && ui.input(|input| {
-                            input.events.iter().any(|event| matches!(event,
-                                egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
-                                    if modifiers.is_none() || modifiers.matches_exact(Modifiers::COMMAND)
-                            ))
-                        });
+                    let enter = focused && !self.desktop.palette && !self.desktop.find && submit_pressed(ui);
                     if output.response.changed() {
                         editor.sync(&mut draft.prompt);
                         attachments_changed = true;
@@ -599,14 +613,12 @@ impl Aero {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let attach = icon(ui, Icon::AttachmentMenu, tr("Добавить вложение", "Add attachment"), CONTROL_HEIGHT);
-                        egui::Popup::menu(&attach).show(|ui| {
-                            if ui.button(tr("Прикрепить файлы…", "Attach files…")).clicked() {
+                        menu::show(&attach, Placement::Above, 236.0, |menu| {
+                            if menu.add(menu::action(Icon::Attach, tr("Прикрепить файлы…", "Attach files…"))).clicked() {
                                 pick_folders = Some(false);
-                                ui.close();
                             }
-                            if ui.button(tr("Прикрепить папки…", "Attach folders…")).clicked() {
+                            if menu.add(menu::action(Icon::Folder, tr("Прикрепить папки…", "Attach folders…"))).clicked() {
                                 pick_folders = Some(true);
-                                ui.close();
                             }
                         });
                         toggle_turbo = icon_toggle(
@@ -628,21 +640,17 @@ impl Aero {
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let sending = runtime.prompt_in_flight();
-                            let enabled = !runtime.configuring && !draft.prompt.is_empty()
+                            let empty = draft.prompt.is_empty();
+                            let enabled = !runtime.configuring && !empty
                                 && draft.unavailable.is_empty();
                             let label = if sending || !runtime.queued_prompts.is_empty() {
                                 tr("Добавить в очередь", "Add to queue")
                             } else {
                                 tr("Отправить", "Send")
                             };
-                            let clicked = send_button(ui, false, enabled, label).clicked();
+                            let clicked = self.dictation.submit_button(ui, empty && draft.unavailable.is_empty(), enabled, label);
                             submit = enabled && (clicked || enter);
-                            if sending
-                                && send_button(ui, true, !runtime.cancelling, tr("Остановить текущий запрос", "Stop current request")).clicked()
-                                && let Some(connection) = &runtime.connection
-                            {
-                                runtime.cancelling = connection.send(Action::Cancel);
-                            }
+                            runtime.stop_button(ui);
                         });
                     });
                     match session_action {
@@ -756,6 +764,26 @@ impl Aero {
             Some(ComposerAction::Connect)
         } else {
             None
+        }
+    }
+}
+
+fn submit_pressed(ui: &Ui) -> bool {
+    ui.input(|input| {
+        input.events.iter().any(|event| matches!(event,
+            egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                if modifiers.is_none() || modifiers.matches_exact(Modifiers::COMMAND)
+        ))
+    })
+}
+
+impl Runtime {
+    pub(super) fn stop_button(&mut self, ui: &mut Ui) {
+        if self.prompt_in_flight()
+            && primary_button(ui, Icon::Stop, !self.cancelling, tr("Остановить текущий запрос", "Stop current request")).clicked()
+            && let Some(connection) = &self.connection
+        {
+            self.cancelling = connection.send(Action::Cancel);
         }
     }
 }
@@ -986,57 +1014,79 @@ fn subscription_quota(
     let button = toolbar_style(ui, |ui| {
         ui.add(Button::new(label).frame_when_inactive(false).truncate())
     }).on_hover_text(tr("Квота подписки", "Subscription quota"));
-    egui::Popup::menu(&button).show(|ui| {
-        ui.set_max_width(320.0);
+    menu::show(&button, Placement::Below, 316.0, |menu| {
         let Some((provider, quota)) = provider.zip(quota) else {
-            ui.label(tr(
-                "Квота подписки недоступна для этого профиля.",
-                "Subscription quota is unavailable for this profile.",
-            ));
+            menu.inset(|ui| {
+                ui.label(RichText::new(tr(
+                    "Квота подписки недоступна для этого профиля.",
+                    "Subscription quota is unavailable for this profile.",
+                )).size(13.0).color(quiet_color()));
+            });
             return;
         };
-        ui.strong(format!("{} · {}", provider.name(), tr("Остаток квоты", "Quota remaining")));
-        if let Some(Ok(limits)) = &quota.result {
-            for limit in limits {
-                ui.label(format!("{}: {}", limit.label(), limit.balance.text()));
+        menu.heading(&format!("{} · {}", provider.name(), tr("Остаток квоты", "Quota remaining")));
+        menu.inset(|ui| {
+            if let Some(Ok(limits)) = &quota.result {
+                for limit in limits {
+                    menu_stat(ui, &limit.label(), limit.balance.text());
+                }
             }
-        }
-        if quota.pending.is_some() {
-            ui.label(tr("Обновляем данные…", "Refreshing…"));
-        } else if let Some(Err(error)) = &quota.result {
-            ui.label(error);
-        }
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(quota.pending.is_none(), Button::new(tr("Обновить", "Refresh"))).clicked() {
-                quota.refresh(provider, ui.ctx());
+            if quota.pending.is_some() {
+                ui.label(RichText::new(tr("Обновляем данные…", "Refreshing…")).small().color(quiet_color()));
+            } else if let Some(Err(error)) = &quota.result {
+                ui.label(RichText::new(error).size(13.0).color(red_color()));
             }
-            ui.hyperlink_to(tr("Открыть у провайдера", "Open provider usage"), provider.usage_url());
         });
+        menu.separator();
+        if menu.add_enabled(quota.pending.is_none(), menu::action(Icon::Refresh, tr("Обновить", "Refresh"))).clicked() {
+            quota.refresh(provider, menu.ui.ctx());
+        }
+        let link = menu.add(menu::action(Icon::ExternalLink, tr("Открыть у провайдера", "Open provider usage")))
+            .on_hover_text(provider.usage_url());
+        if link.clicked() || link.middle_clicked() {
+            menu.ui.ctx().open_url(egui::OpenUrl {
+                url: provider.usage_url().into(),
+                new_tab: link.clicked_with_open_in_background(),
+            });
+            menu.ui.close();
+        }
     });
+}
+
+fn menu_stat(ui: &mut Ui, name: &str, value: impl ToString) -> egui::Response {
+    ui.horizontal(|ui| {
+        let value = egui::WidgetText::from(RichText::new(value.to_string()).color(text_color()))
+            .into_galley(ui, Some(egui::TextWrapMode::Wrap), ui.available_width() * 0.5, egui::TextStyle::Button);
+        let width = (ui.available_width() - value.size().x - ui.spacing().item_spacing.x).max(1.0);
+        let label = egui::WidgetText::from(RichText::new(name).size(13.0).color(quiet_color()))
+            .into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Body);
+        let response = ui.label(label);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(value));
+        response
+    }).inner
 }
 
 fn context_menu(ui: &mut Ui, chat: &Chat, runtime: Option<&Runtime>) {
     if let Some(runtime) = runtime {
         if let Some(tokens) = runtime.last_tokens {
-            ui.label(format!("{}: {tokens}", tr("Последний запрос, токены", "Last turn tokens")));
+            menu_stat(ui, tr("Последний запрос, токены", "Last turn tokens"), tokens);
         }
         if let Some(value) = &runtime.turn_cost {
-            ui.label(format!("{}: {value}", tr("Стоимость запроса", "Turn cost")));
+            menu_stat(ui, tr("Стоимость запроса", "Turn cost"), value);
         }
         if let Some(value) = &runtime.session_cost {
-            ui.label(format!("{}: {value}", tr("Стоимость сессии", "Session cost")));
+            menu_stat(ui, tr("Стоимость сессии", "Session cost"), value);
         }
     }
     if let Some(usage) = &chat.reported_usage {
-        ui.label(format!(
-            "{}: {}",
+        menu_stat(
+            ui,
             tr(
                 "Расход токенов по данным агента",
                 "Token usage reported by agent"
             ),
             usage.tokens
-        ))
+        )
         .on_hover_text(format!(
             "{}: {}",
             tr(
@@ -1047,22 +1097,18 @@ fn context_menu(ui: &mut Ui, chat: &Chat, runtime: Option<&Runtime>) {
         ));
     }
     if let Some((used, size)) = runtime.and_then(|runtime| runtime.context_usage) {
-        ui.label(format!(
-            "{}: {used} / {size}",
-            tr("Токены в контексте", "Context tokens")
-        ));
+        menu_stat(ui, tr("Токены в контексте", "Context tokens"), format!("{used} / {size}"));
     } else if chat.reported_usage.is_none() {
-        ui.label(tr(
+        ui.label(RichText::new(tr(
             "Нет данных агента о токенах",
             "No token data from the agent",
-        ));
+        )).size(13.0).color(quiet_color()));
     }
-    ui.label(format!(
-        "{}: {:.1} {}",
+    menu_stat(
+        ui,
         tr("Текст, отправленный Aero", "Text sent by Aero"),
-        chat.sent_text_bytes as f64 / 1024.0,
-        tr("КиБ", "KiB")
-    ));
+        format!("{:.1} {}", chat.sent_text_bytes as f64 / 1024.0, tr("КиБ", "KiB")),
+    );
 }
 
 fn attachment_label(file: &Attachment) -> String {
@@ -1073,72 +1119,64 @@ fn attachment_label(file: &Attachment) -> String {
     }
 }
 
-fn attachment_options(popup: egui::Popup<'_>, id: egui::Id, file: &mut Attachment) -> bool {
+fn attachment_options(trigger: &egui::Response, id: egui::Id, file: &mut Attachment) -> bool {
     let range_id = id.with("range");
     let mut mode = file.mode;
-    popup
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
-            if ui
-                .selectable_label(
-                    mode == AttachmentMode::Auto,
-                    tr("Автоматически", "Automatic"),
-                )
-                .on_hover_text(tr(
-                    "До 16 КиБ текста на сообщение, остальное — ссылками.",
-                    "Up to 16 KiB of attachment text per message; the rest is shared as links.",
-                ))
-                .clicked()
-            {
-                mode = AttachmentMode::Auto;
-                ui.close();
-            }
-            if ui
-                .selectable_label(
-                    mode == AttachmentMode::Link,
-                    tr("Только ссылка", "Link only"),
-                )
-                .clicked()
-            {
-                mode = AttachmentMode::Link;
-                ui.close();
-            }
-            let count = file.line_count();
-            if count == 0 {
-                return;
-            }
-            ui.separator();
-            let mut range =
-                ui.data_mut(|data| data.get_temp(range_id))
-                    .unwrap_or_else(|| match mode {
-                        AttachmentMode::Lines { first, last } => {
-                            (first.min(count), last.min(count))
-                        }
-                        _ => (1, count.min(20)),
-                    });
-            range.0 = range.0.clamp(1, count);
-            range.1 = range.1.clamp(1, count);
-            ui.horizontal(|ui| {
-                ui.label(tr("Строки", "Lines"));
-                ui.add(egui::DragValue::new(&mut range.0).range(1..=count).speed(1));
-                ui.label("–");
-                ui.add(egui::DragValue::new(&mut range.1).range(1..=count).speed(1));
-            });
-            ui.data_mut(|data| data.insert_temp(range_id, range));
-            if ui
-                .add_enabled(
-                    range.0 <= range.1,
-                    Button::new(tr("Выбрать строки", "Use line range")),
-                )
-                .clicked()
-            {
-                mode = AttachmentMode::Lines {
-                    first: range.0,
-                    last: range.1,
-                };
-                ui.close();
-            }
+    menu::show(trigger, Placement::Context, 284.0, |menu| {
+        menu.heading(&file.name);
+        let auto = menu::action(Icon::File, tr("Автоматически", "Automatic"))
+            .checked(mode == AttachmentMode::Auto);
+        if menu.add(auto).on_hover_text(tr(
+            "До 16 КиБ текста на сообщение, остальное — ссылками.",
+            "Up to 16 KiB of attachment text per message; the rest is shared as links.",
+        )).clicked() {
+            mode = AttachmentMode::Auto;
+        }
+        let link = menu::action(Icon::Link, tr("Только ссылка", "Link only"))
+            .checked(mode == AttachmentMode::Link);
+        if menu.add(link).clicked() {
+            mode = AttachmentMode::Link;
+        }
+        let count = file.line_count();
+        if count == 0 {
+            return;
+        }
+        menu.separator();
+        let mut range = menu.ui.data(|data| data.get_temp(range_id)).unwrap_or_else(|| match mode {
+            AttachmentMode::Lines { first, last } => (first, last),
+            _ => (1, count.min(20)),
         });
+        range.0 = range.0.clamp(1, count);
+        range.1 = range.1.clamp(1, count);
+        let (first, last) = menu.inset(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr("Строки", "Lines")).size(13.0).color(quiet_color()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().interact_size.x = 64.0;
+                    let last = ui.add(egui::DragValue::new(&mut range.1).range(1..=count).speed(1))
+                        .on_hover_text(tr("Последняя строка", "Last line"));
+                    ui.label(tr("–", "–"));
+                    let first = ui.add(egui::DragValue::new(&mut range.0).range(1..=count).speed(1))
+                        .on_hover_text(tr("Первая строка", "First line"));
+                    (first, last)
+                }).inner
+            }).inner
+        });
+        menu.track(&first);
+        menu.track(&last);
+        menu.ui.data_mut(|data| data.insert_temp(range_id, range));
+        let lines = menu::action(Icon::Lines, tr("Выбрать строки", "Use line range"))
+            .checked(matches!(mode, AttachmentMode::Lines { .. }));
+        if menu.add_enabled(range.0 <= range.1, lines)
+            .on_disabled_hover_text(tr(
+                "Начальная строка не может быть больше конечной.",
+                "The first line cannot be after the last line.",
+            ))
+            .clicked()
+        {
+            mode = AttachmentMode::Lines { first: range.0, last: range.1 };
+        }
+    });
     let changed = file.mode != mode;
     file.mode = mode;
     changed
@@ -1312,21 +1350,24 @@ impl InlineEditor {
 
     fn attachment_menu(&mut self, ui: &Ui, output: &TextEditOutput) -> bool {
         let response = &output.response;
-        let menu = self.id.with("attachment-menu");
-        let target = if response.secondary_clicked() {
-            let target = response.interact_pointer_pos().and_then(|pointer| {
-                output.text_clip_rect.contains(pointer).then_some(())?;
-                self.text.chars().enumerate().find_map(|(position, c)| {
-                    let index = token_index(c)?;
-                    attachment_rect(&output.galley, output.galley_pos, position)
-                        .contains(pointer)
-                        .then_some(index)
-                })
+        let target_id = self.id.with("attachment-menu");
+        let keyboard = menu::context_key(response);
+        let target = if response.secondary_clicked() || keyboard {
+            let pointer = response.interact_pointer_pos().filter(|p| output.text_clip_rect.contains(*p));
+            let caret = output.cursor_range.map(|range| range.primary.index);
+            let target = self.text.chars().enumerate().find_map(|(position, c)| {
+                let index = token_index(c)?;
+                let hit = if keyboard {
+                    caret == Some(position) || caret == Some(position + 1)
+                } else {
+                    pointer.is_some_and(|p| attachment_rect(&output.galley, output.galley_pos, position).contains(p))
+                };
+                hit.then_some(index)
             });
-            ui.data_mut(|data| data.insert_temp(menu, target));
+            ui.data_mut(|data| data.insert_temp(target_id, target));
             target
         } else {
-            ui.data(|data| data.get_temp::<Option<usize>>(menu))
+            ui.data(|data| data.get_temp::<Option<usize>>(target_id))
                 .flatten()
         };
         let Some(file) = target.and_then(|index| self.files.get_mut(index)) else {
@@ -1335,11 +1376,7 @@ impl InlineEditor {
         if file.is_directory() {
             return false;
         }
-        attachment_options(
-            egui::Popup::context_menu(response).id(menu),
-            menu.with(target),
-            file,
-        )
+        attachment_options(response, target_id.with(target), file)
     }
 
     fn insert_attachments(
@@ -1634,23 +1671,19 @@ fn provider_picker(
     let provider = runtime.next_agent.as_ref().unwrap_or(&chat.agent);
     ui.add_enabled_ui(runtime.next_agent.is_none() && !runtime.configuring, |ui| {
         let trigger = picker_text(ui, &provider.name, width, None);
-        egui::Popup::from_toggle_button_response(&trigger)
-            .align(egui::RectAlign::TOP_START)
-            .gap(8.0)
-            .show(|ui| {
-                for agent in model::presets().iter().chain(agents) {
-                    if ui
-                        .selectable_label(agent.id == chat.agent.id, &agent.name)
-                        .clicked()
-                        && agent.id != chat.agent.id
-                    {
-                        ui.close();
-                        return Some(agent.clone());
-                    }
+        menu::show(&trigger, Placement::Above, 238.0, |menu| {
+            let presets = model::presets();
+            for (index, agent) in presets.iter().chain(agents).enumerate() {
+                if index == presets.len() {
+                    menu.separator();
                 }
-                None
-            })
-            .and_then(|output| output.inner)
+                let selected = agent.id == chat.agent.id;
+                if menu.add(menu::choice(selected, &agent.name)).clicked() && !selected {
+                    return Some(agent.clone());
+                }
+            }
+            None
+        }).flatten()
     })
     .inner
 }
@@ -1662,22 +1695,11 @@ fn picker_text(ui: &mut Ui, name: &str, width: f32, open: Option<bool>) -> egui:
         ui.spacing_mut().interact_size.y = PICKER_HEIGHT;
         ui.allocate_ui(vec2(width, PICKER_HEIGHT), |ui| {
             ui.set_max_width(width);
-            let output = Button::new(name)
+            let button = Button::new(name)
                 .frame_when_inactive(false)
-                .right_text(egui::Atom::custom(ui.id().with("picker-arrow"), vec2(12.0, 12.0)))
                 .min_size(vec2(0.0, PICKER_HEIGHT))
-                .truncate()
-                .atom_ui(ui);
-            for (_, rect) in output.custom_rects() {
-                popup_chevron(
-                    ui,
-                    &output.response,
-                    rect.center(),
-                    ui.style().interact(&output.response).text_color(),
-                    open.unwrap_or_else(|| popup_open(&output.response)),
-                );
-            }
-            output.response.on_hover_text(name)
+                .truncate();
+            menu::picker(ui, button, open).on_hover_text(name)
         })
         .inner
     })
@@ -1693,7 +1715,8 @@ struct ModelSearch {
 fn model_search(ui: &mut Ui, model: &acp::Config, width: f32) -> Option<(String, serde_json::Value)> {
     let id = ui.make_persistent_id(("model-search", &model.id));
     let field_id = id.with("field");
-    let state: Option<ModelSearch> = ui.data_mut(|data| data.remove_temp(id));
+    let state: Option<ModelSearch> = ui.data_mut(|data| data.remove_temp(id))
+        .filter(|_| egui::Popup::is_id_open(ui.ctx(), id));
     let name = model.current_name();
     let name = if name.is_empty() {
         tr("Модель", "Model")
@@ -1705,6 +1728,7 @@ fn model_search(ui: &mut Ui, model: &acp::Config, width: f32) -> Option<(String,
     let (escape, tab) = ui.input(|input| (input.key_pressed(Key::Escape), input.key_pressed(Key::Tab)));
     if !ui.is_enabled() || (!opening && (state.is_none() || trigger.clicked() || escape || tab)) {
         if state.is_some() {
+            egui::Popup::close_id(ui.ctx(), id);
             ui.memory_mut(|mem| mem.surrender_focus(field_id));
             if escape && ui.is_enabled() {
                 trigger.request_focus();
@@ -1716,11 +1740,13 @@ fn model_search(ui: &mut Ui, model: &acp::Config, width: f32) -> Option<(String,
         focus_pending: true,
         ..Default::default()
     });
-    let popup = toolbar_popup(ui, &trigger)
-        .id(id)
-        .open(true)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
+    let popup = menu::surface(
+        egui::Popup::from_toggle_button_response(&trigger)
+            .id(id)
+            .align(egui::RectAlign::TOP_START)
+            .gap(6.0),
+        304.0,
+        |ui| {
             if state.focus_pending && !opening && ui.is_enabled() {
                 ui.memory_mut(|mem| mem.request_focus(field_id));
                 state.focus_pending = false;
@@ -1778,22 +1804,29 @@ fn model_search(ui: &mut Ui, model: &acp::Config, width: f32) -> Option<(String,
                 .then(|| matches.get(state.cursor.unwrap_or(0)))
                 .flatten()
                 .map(|choice| &choice.0);
-            let list_height = (popup_list_height(ui, &trigger) - field.rect.height() - ui.spacing().item_spacing.y)
-                .max(PICKER_HEIGHT);
-            let mut list = egui::ScrollArea::vertical().max_height(list_height)
-                .auto_shrink([false, true]);
+            // The popup opens upwards: keep the search field still as results narrow.
+            ui.add_space(4.0);
+            let gap = ui.spacing().item_spacing.y;
+            let height = ((menu::ROW_HEIGHT + gap) * model.choices.len() as f32 - gap)
+                .min(ui.available_height()).max(menu::ROW_HEIGHT);
+            let mut list = egui::ScrollArea::vertical()
+                .min_scrolled_height(menu::ROW_HEIGHT)
+                .max_height(height)
+                .auto_shrink([false, false]);
             if reset_scroll {
                 list = list.vertical_scroll_offset(0.0);
             }
             list.show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.spacing_mut().interact_size.y = PICKER_HEIGHT;
                 if matches.is_empty() {
-                    ui.label(RichText::new(tr("Модели не найдены", "No matching models")).color(quiet_color()));
+                    let message = RichText::new(tr("Модели не найдены", "No matching models"))
+                        .size(13.0).color(quiet_color());
+                    ui.add_sized(vec2(ui.available_width(), height), egui::Label::new(message));
                 }
                 for (row, &(key, name)) in matches.iter().enumerate() {
                     let highlighted = state.cursor == Some(row);
-                    let response = model_choice(ui, model, key, name, highlighted);
+                    let response = ui.push_id(key, |ui| {
+                        menu::choice(model.current.as_str() == Some(key), name).draw(ui, Some(highlighted))
+                    }).inner;
                     if highlighted && (up || down) {
                         response.scroll_to_me(Some(Align::Center));
                     }
@@ -1803,9 +1836,11 @@ fn model_search(ui: &mut Ui, model: &acp::Config, width: f32) -> Option<(String,
                 }
             });
             selected
-        });
+        },
+    );
     if let Some(popup) = popup {
         if let Some(key) = popup.inner {
+            egui::Popup::close_id(ui.ctx(), id);
             trigger.request_focus();
             return (model.current.as_str() != Some(key)).then(|| (model.id.clone(), key.clone().into()));
         }
@@ -1818,22 +1853,6 @@ fn model_search(ui: &mut Ui, model: &acp::Config, width: f32) -> Option<(String,
     None
 }
 
-fn toolbar_popup<'a>(ui: &Ui, trigger: &egui::Response) -> egui::Popup<'a> {
-    let viewport = ui.ctx().content_rect();
-    let popup_width = (viewport.width() - 24.0).clamp(0.0, 304.0);
-    egui::Popup::from_response(trigger)
-        .align(egui::RectAlign::TOP_START)
-        .gap(8.0)
-        .width(popup_width)
-        .frame(Frame::popup(ui.style()).inner_margin(Margin::same(8)))
-}
-
-fn popup_list_height(ui: &Ui, trigger: &egui::Response) -> f32 {
-    let viewport = ui.ctx().content_rect();
-    let room = (trigger.rect.top() - viewport.top()).max(viewport.bottom() - trigger.rect.bottom());
-    (room - 24.0).clamp(64.0, 300.0)
-}
-
 fn session_settings(
     ui: &mut Ui,
     options: &[acp::Config],
@@ -1841,74 +1860,33 @@ fn session_settings(
 ) -> Option<(String, serde_json::Value)> {
     let label = tr("Параметры сессии", "Session settings");
     let trigger = icon(ui, Icon::Settings, label, CONTROL_HEIGHT);
-    let popup = toolbar_popup(ui, &trigger)
-        .open_memory(trigger.clicked().then_some(egui::SetOpenCommand::Toggle))
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     let mut selection = None;
-    popup.show(|ui| {
-        egui::ScrollArea::vertical()
-            .max_height(popup_list_height(ui, &trigger))
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for (_, option) in options
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| Some(*index) != model_index)
-                {
-                    ui.push_id(&option.id, |ui| {
-                        if let Some(mut enabled) = option.current.as_bool() {
-                            if ui.checkbox(&mut enabled, &option.name).changed() {
-                                selection = Some((option.id.clone(), enabled.into()));
-                            }
-                        } else {
-                            ui.label(semibold(&option.name));
-                            toolbar_style(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    for (key, name) in &option.choices {
-                                        let selected = option.current.as_str() == Some(key);
-                                        if ui.selectable_label(selected, name).clicked() && !selected {
-                                            selection = Some((option.id.clone(), key.clone().into()));
-                                        }
-                                    }
-                                });
-                            });
-                        }
-                    });
+    menu::show(&trigger, Placement::Above, 304.0, |menu| {
+        let mut first = true;
+        for (index, option) in options.iter().enumerate() {
+            if Some(index) == model_index {
+                continue;
+            }
+            if !first {
+                menu.separator();
+            }
+            first = false;
+            if let Some(enabled) = option.current.as_bool() {
+                if menu.add(menu::toggle(enabled, &option.name)).clicked() {
+                    selection = Some((option.id.clone(), (!enabled).into()));
                 }
-            });
-        if selection.is_some() {
-            ui.close();
+            } else {
+                menu.heading(&option.name);
+                for (key, name) in &option.choices {
+                    let selected = option.current.as_str() == Some(key);
+                    if menu.add(menu::choice(selected, name)).clicked() && !selected {
+                        selection = Some((option.id.clone(), key.clone().into()));
+                    }
+                }
+            }
         }
     });
     selection
-}
-
-fn model_choice(ui: &mut Ui, option: &acp::Config, key: &str, name: &str, highlighted: bool) -> egui::Response {
-    let selected = option.current.as_str() == Some(key);
-    ui.push_id(key, |ui| {
-        let output = Button::new(RichText::new(name).color(if selected { mint() } else { text_color() }))
-            .right_text(egui::Atom::custom(ui.id(), vec2(14.0, 14.0)))
-            .min_size(vec2(ui.available_width(), PICKER_HEIGHT))
-            .truncate()
-            .sense(Sense::click().difference(Sense::focusable_noninteractive()))
-            .frame_when_inactive(highlighted)
-            .atom_ui(ui);
-        output.response.widget_info(|| {
-            egui::WidgetInfo::selected(
-                egui::WidgetType::SelectableLabel,
-                ui.is_enabled(),
-                selected,
-                name,
-            )
-        });
-        if selected {
-            for (_, rect) in output.custom_rects() {
-                glyph(ui, Icon::Check, rect.center(), 15.0, mint());
-            }
-        }
-        output.response.on_hover_text(name)
-    })
-    .inner
 }
 
 fn centered(ui: &mut Ui, max_width: f32, left_gutter: i8, add: impl FnOnce(&mut Ui)) {
@@ -2123,6 +2101,7 @@ fn prompt_rail(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn render_context() -> egui::Context {
         let ctx = egui::Context::default();
@@ -2210,6 +2189,54 @@ mod tests {
                 assert!(draft.prompt.files[2].is_directory());
             },
         );
+    }
+
+    #[test]
+    fn attachment_menu_keyboard_choice_does_not_submit_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "one\ntwo").unwrap();
+        let mut editor = InlineEditor::new(&Prompt {
+            files: vec![Attachment::open(&path).unwrap()],
+            ..Default::default()
+        });
+        let id = editor.id;
+        let ctx = render_context();
+        let mut render = |key: Option<Key>| {
+            let modifiers = if key == Some(Key::F10) { Modifiers::SHIFT } else { Modifiers::NONE };
+            let events = key.into_iter().map(|key| egui::Event::Key {
+                key, physical_key: None, pressed: true, repeat: false, modifiers,
+            }).collect();
+            let _ = ctx.run(
+                egui::RawInput { events, modifiers, focused: true, ..Default::default() },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let output = editor.show(ui, key.is_none());
+                        assert!(!output.response.has_focus() || !submit_pressed(ui));
+                        editor.attachment_menu(ui, &output);
+                    });
+                },
+            );
+            editor.files[0].mode
+        };
+        render(None);
+        render(Some(Key::F10));
+        assert!(egui::Popup::is_any_open(&ctx));
+        render(Some(Key::ArrowDown));
+        assert!(render(Some(Key::Escape)) == AttachmentMode::Auto);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        render(Some(Key::F10));
+        render(Some(Key::ArrowDown));
+        assert!(render(Some(Key::Enter)) == AttachmentMode::Link);
+        assert!(!egui::Popup::is_any_open(&ctx));
+
+        render(Some(Key::F10));
+        render(Some(Key::Tab));
+        render(Some(Key::ArrowUp));
+        render(Some(Key::Tab));
+        render(Some(Key::Tab));
+        assert!(matches!(render(Some(Key::Enter)), AttachmentMode::Lines { first: 2, last: 2 }));
     }
 
     #[test]
@@ -2521,11 +2548,11 @@ mod tests {
     fn completed_tools_collapse_without_hiding_failures_or_pending_actions() {
         let mut chat = Chat::new(model::presets()[0].clone());
         for status in ["completed", "completed", "completed", "failed", "pending"] {
-            chat.items.push(Item::Tool(model::Tool {
+            chat.items_mut().push(Item::Tool(Arc::new(model::Tool {
                 title: status.into(),
                 status: status.into(),
                 ..Default::default()
-            }));
+            })));
         }
         let ctx = render_context();
         let output = ctx.run(egui::RawInput::default(), |ctx| {
@@ -2603,7 +2630,7 @@ mod tests {
                 });
             },
         );
-        let measured = layout.messages[0].unwrap().2;
+        let measured = layout.messages[0].unwrap().size;
         assert!(measured.x <= 320.0, "{measured:?}");
         for value in [
             "Before the tables.",
@@ -2631,6 +2658,14 @@ mod tests {
         let mut chat = Chat::new(model::presets()[1].clone());
         for i in 0..20 {
             chat.append(Role::User, &format!("Question {i}: how does this work?"));
+            if i == 0 {
+                for _ in 0..3 {
+                    chat.items_mut().push(Item::Tool(Arc::new(model::Tool {
+                        status: "completed".into(),
+                        ..Default::default()
+                    })));
+                }
+            }
             chat.append(Role::Agent, "A paragraph with **Markdown**.");
         }
         let mut cache = CommonMarkCache::default();
@@ -2651,7 +2686,7 @@ mod tests {
         };
         let first = frame(&mut layout);
         assert!(first.0.is_some_and(|index| index > 0));
-        assert!(matches!(layout.messages[0], Some((Role::User, ..))));
+        assert!(matches!(layout.messages[0].unwrap().text, Some((Role::User, _))));
         assert_eq!(frame(&mut layout), first);
     }
 
@@ -2717,7 +2752,7 @@ mod tests {
         let answer = "A paragraph in the response.\n\n".repeat(25);
         chat.append(Role::Agent, &answer);
         chat.append(Role::Thought, "Not a prompt");
-        chat.items.push(Item::Text {
+        chat.items_mut().push(Item::Text {
             role: Role::User,
             text: String::new(),
             files: vec![model::MessageFile::Name("reference.txt".into())],
@@ -2843,6 +2878,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add_space(290.0);
                         selected = model_search(ui, &options[0], 160.0);
                     });
                 },
@@ -2873,8 +2909,10 @@ mod tests {
         click(trigger);
         let (open, _) = render(vec![]);
         assert_eq!(position(&open, "GPT-6.2 Sol"), Some(trigger));
-        assert!(position(&open, search_hint).is_some());
-        let (filtered, _) = render(vec![egui::Event::Text("ASTRA gpt".into())]);
+        let field_y = position(&open, search_hint).unwrap().y;
+        render(vec![egui::Event::Text("ASTRA gpt".into())]);
+        let (filtered, _) = render(vec![]);
+        assert_eq!(position(&filtered, "ASTRA gpt").unwrap().y, field_y);
         assert_eq!(position(&filtered, "GPT-6.2 Sol"), Some(trigger));
         assert!(position(&filtered, "Claude Haiku 4.5").is_none());
         let astra = position(&filtered, "GPT-6.2 Astra").unwrap();
@@ -2904,7 +2942,7 @@ mod tests {
         assert_eq!(selected, Some(("model".into(), "astra".into())));
 
         click(trigger);
-        click(egui::pos2(16.0, 340.0));
+        click(egui::pos2(16.0, 16.0));
         let (closed, _) = render(vec![]);
         assert!(position(&closed, search_hint).is_none());
         assert!(position(&closed, "GPT-6.2 Astra").is_none());
@@ -2927,6 +2965,13 @@ mod tests {
                 name: "Reasoning effort".into(),
                 current: "medium".into(),
                 choices: vec![("medium".into(), "Medium".into()), ("high".into(), "High".into())],
+                category: None,
+            },
+            acp::Config {
+                id: "fast".into(),
+                name: "Fast".into(),
+                current: true.into(),
+                choices: Vec::new(),
                 category: None,
             },
         ];
@@ -2958,6 +3003,11 @@ mod tests {
         assert!(position("GPT Sol").is_none());
         let (_, selected) = click(position("High").unwrap());
         assert_eq!(selected, Some(("effort".into(), "high".into())));
+        click(egui::pos2(24.0, 24.0));
+        render(vec![]);
+        let (_, selected) = click(egui::pos2(260.0, position("Fast").unwrap().y));
+        assert_eq!(selected, Some(("fast".into(), false.into())));
+        assert!(!egui::Popup::is_any_open(&context));
     }
 
     #[test]
@@ -3182,42 +3232,42 @@ fn messages(
     layout.messages.resize(chat.items.len(), None);
     let visible = ui.clip_rect().expand(96.0);
     let prompt_line = ui.clip_rect().top() + f32::from(TRANSCRIPT_MARGIN_Y) + 12.0;
+    // Tool and plan updates can rewrite any row after the most recent prompt.
+    let current_turn = chat
+        .items
+        .iter()
+        .rposition(|item| matches!(item, Item::Text { role: Role::User, .. }))
+        .unwrap_or(0);
     let mut current_prompt = None;
     let mut grouped_until = 0;
     for (index, item) in chat.items.iter().enumerate() {
         if index < grouped_until {
             continue;
         }
-        if matches!(
-            item,
-            Item::Text {
-                role: Role::Thought,
-                ..
-            }
-        ) {
-            continue;
-        }
         let message = match item {
-            Item::Text { role, text, .. } if matches!(role, Role::Agent | Role::User) => {
-                Some((*role, text.len()))
-            }
+            Item::Text { role: Role::Thought, .. } => continue,
+            Item::Text { role, text, .. } => Some((*role, text.len())),
             _ => None,
         };
-        // Prompts are immutable; streamed replies grow in place.
-        if let Some((role, len)) = message
+        let mut cacheable = index < current_turn || !matches!(item, Item::Tool(_) | Item::Plan(_));
+        if cacheable
             && jump != Some(index)
-            && let Some((measured_role, measured_len, size)) = layout.messages[index]
-            && role == measured_role && len == measured_len
+            && let Some(measured) = layout.messages[index]
+            && measured.text == message
         {
-            let rect = egui::Rect::from_min_size(ui.next_widget_position(), size);
+            let rect = egui::Rect::from_min_size(ui.next_widget_position(), measured.size);
             if rect.bottom() < visible.top() || rect.top() > visible.bottom() {
-                if role == Role::User && (current_prompt.is_none() || rect.top() <= prompt_line) {
+                if matches!(message, Some((Role::User, _)))
+                    && (current_prompt.is_none() || rect.top() <= prompt_line)
+                {
                     current_prompt = Some(index);
                 }
+                grouped_until = measured.end;
                 ui.advance_cursor_after_rect(rect);
                 continue;
             }
         }
+        grouped_until = index + 1;
         let response = ui.push_id(index, |ui| match item {
             Item::AgentChanged(name) => {
                 ui.horizontal(|ui| {
@@ -3324,7 +3374,7 @@ fn messages(
                 if count >= 3 {
                     grouped_until = index + count;
                     let summary = format!("{}: {count}", tr("Выполнено действий", "Completed actions"));
-                    egui::CollapsingHeader::new(RichText::new(summary).color(quiet_color()))
+                    let group = egui::CollapsingHeader::new(RichText::new(summary).color(quiet_color()))
                         .id_salt("completed-tools")
                         .icon(disclosure_chevron)
                         .show(ui, |ui| {
@@ -3334,8 +3384,10 @@ fn messages(
                                 }
                             }
                         });
+                    cacheable &= group.fully_closed() && !group.header_response.changed();
                 } else {
-                    tool_card(ui, tool);
+                    let collapsed = tool_card(ui, tool);
+                    cacheable &= collapsed;
                 }
             }
             Item::Plan(steps) => {
@@ -3361,12 +3413,14 @@ fn messages(
                     });
             }
         });
-        if let Some((role, len)) = message {
-            if role == Role::Agent && jump == Some(index) {
-                response.response.scroll_to_me(Some(Align::Min));
-            }
-            layout.messages[index] = Some((role, len, response.response.rect.size()));
+        if jump == Some(index) && matches!(message, Some((Role::Agent, _))) {
+            response.response.scroll_to_me(Some(Align::Min));
         }
+        layout.messages[index] = cacheable.then_some(MeasuredRow {
+            text: message,
+            end: grouped_until,
+            size: response.response.rect.size(),
+        });
     }
     if let Some(runtime) = runtime {
         super::subagents::root_messages(ui, runtime, chat.session.as_deref());
@@ -3395,7 +3449,8 @@ fn messages(
     current_prompt
 }
 
-fn tool_card(ui: &mut Ui, tool: &model::Tool) {
+// Only fully collapsed cards have a stable height while offscreen.
+fn tool_card(ui: &mut Ui, tool: &model::Tool) -> bool {
     let title = if tool.title.is_empty() {
         tr("Вызов инструмента", "Tool call")
     } else {
@@ -3429,21 +3484,18 @@ fn tool_card(ui: &mut Ui, tool: &model::Tool) {
                 }
                 let response = ui.add(label);
                 if expandable {
-                    response
-                        .clone()
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .context_menu(|ui| {
-                            if ui.button(tr("Скопировать название", "Copy title")).clicked() {
-                                ui.ctx().copy_text(title.to_owned());
-                                ui.close();
-                            }
-                        });
+                    response.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+                    menu::show(&response, Placement::Context, 244.0, |menu| {
+                        if menu.add(menu::action(Icon::Copy, tr("Скопировать название", "Copy title"))).clicked() {
+                            menu.ui.ctx().copy_text(title.to_owned());
+                        }
+                    });
                 }
                 (long, expandable, response.clicked())
             });
             let (long, expandable, title_clicked) = header.inner;
             if !expandable {
-                return;
+                return true;
             }
 
             let mut state =
@@ -3467,14 +3519,17 @@ fn tool_card(ui: &mut Ui, tool: &model::Tool) {
             let toggle = toggle
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(label);
-            disclosure_chevron(ui, state.openness(ui.ctx()), &toggle);
+            let openness = state.openness(ui.ctx());
+            disclosure_chevron(ui, openness, &toggle);
             state.show_body_unindented(ui, |ui| {
                 if long {
                     code(ui, title, quiet_color());
                 }
                 tool_details(ui, &tool.content);
             });
-        });
+            !state.is_open() && openness == 0.0
+        })
+        .inner
 }
 
 fn tool_details(ui: &mut Ui, details: &[ToolContent]) {

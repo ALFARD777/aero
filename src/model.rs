@@ -2,12 +2,15 @@ use crate::locale::{Language, tr};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use uuid::Uuid;
+
+pub(crate) mod zed;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Agent {
@@ -61,6 +64,16 @@ pub fn presets() -> [Agent; 4] {
 
 pub const DEFAULT_ACCENT: [u8; 3] = [235, 151, 115];
 
+pub(crate) fn parse_accent(input: &str) -> Option<[u8; 3]> {
+    let input = input.trim();
+    let digits = input.strip_prefix('#').unwrap_or(input);
+    if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum Theme {
     #[default]
@@ -109,10 +122,12 @@ impl Default for Settings {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
     pub projects: Vec<Project>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<ProjectFolder>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub closed_projects: Vec<Project>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,6 +161,53 @@ impl State {
         } else {
             group.name()
         }
+    }
+
+    pub fn folder_for(&self, project: Uuid) -> Option<&ProjectFolder> {
+        self.folders.iter().find(|folder| folder.projects.contains(&project))
+    }
+
+    pub fn group_label(&self, project: &Project) -> String {
+        let name = self.group_name(project);
+        match self.folder_for(project.id) {
+            Some(folder) => format!("{name} · {}", folder.name),
+            None => name,
+        }
+    }
+
+    pub fn save_folder(&mut self, mut folder: ProjectFolder) {
+        // Editing a folder can move several projects out of other folders at once.
+        for other in &mut self.folders {
+            if other.id != folder.id {
+                other.projects.retain(|id| !folder.projects.contains(id));
+            }
+        }
+        if let Some(current) = self.folders.iter_mut().find(|f| f.id == folder.id) {
+            if !folder.projects.is_subset(&current.projects) {
+                folder.collapsed = false;
+            }
+            *current = folder;
+        } else {
+            self.folders.push(folder);
+        }
+    }
+
+    pub fn move_project(&mut self, project: Uuid, destination: Option<Uuid>) -> bool {
+        if !self.projects.iter().any(|p| p.id == project)
+            || destination.is_some_and(|id| !self.folders.iter().any(|f| f.id == id))
+        {
+            return false;
+        }
+        let mut changed = false;
+        for folder in &mut self.folders {
+            if Some(folder.id) == destination {
+                changed |= folder.projects.insert(project);
+                changed |= std::mem::take(&mut folder.collapsed);
+            } else {
+                changed |= folder.projects.remove(&project);
+            }
+        }
+        changed
     }
 
     pub fn new_project_chat(&self) -> Chat {
@@ -202,6 +264,9 @@ impl State {
         project.last_chat = Some(chat_id);
         let agent = chat.agent.id.clone();
         let config = chat.config.clone();
+        if let Some(folder) = self.folders.iter_mut().find(|f| f.projects.contains(&project_id)) {
+            folder.collapsed = false;
+        }
         self.active_project = Some(project_id);
         self.selected = Some(chat_id);
         self.last_agent = Some(agent);
@@ -210,7 +275,37 @@ impl State {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderIcon {
+    #[default]
+    Folder,
+    Briefcase,
+    Code,
+    Rocket,
+    Flask,
+    Book,
+    Gamepad,
+    House,
+    Star,
+    Heart,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProjectFolder {
+    pub id: Uuid,
+    pub name: String,
+    pub color: [u8; 3],
+    #[serde(default)]
+    pub icon: FolderIcon,
+    #[serde(default)]
+    pub collapsed: bool,
+    // Closed projects keep their place until they are reopened or the folder is removed.
+    #[serde(default)]
+    pub projects: BTreeSet<Uuid>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Project {
     pub id: Uuid,
     pub path: PathBuf,
@@ -222,6 +317,22 @@ pub struct Project {
 }
 
 impl Project {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            path,
+            collapsed: false,
+            last_chat: None,
+            chats: Vec::new(),
+        }
+    }
+
+    pub fn standalone() -> Option<Self> {
+        let home = directories::BaseDirs::new()?;
+        let path = dunce::canonicalize(home.home_dir()).ok()?;
+        path.is_dir().then(|| Self::new(path))
+    }
+
     pub fn name(&self) -> String {
         self.path
             .file_name()
@@ -270,7 +381,7 @@ impl SessionConfig {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Chat {
     pub id: Uuid,
     #[serde(default)]
@@ -286,6 +397,8 @@ pub struct Chat {
     pub title: String,
     pub agent: Agent,
     pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub import_history: bool,
     #[serde(flatten)]
     pub config: SessionConfig,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -298,21 +411,27 @@ pub struct Chat {
     pub reported_usage: Option<ReportedUsage>,
     #[serde(default, skip_serializing_if = "DraftRecord::is_empty")]
     pub draft: DraftRecord,
-    pub items: Vec<Item>,
+    pub items: Arc<Vec<Item>>,
 }
 
 impl Chat {
+    // Autosave snapshots share unchanged transcripts with the UI.
+    pub fn items_mut(&mut self) -> &mut Vec<Item> {
+        Arc::make_mut(&mut self.items)
+    }
+
     pub fn switch_agent(&mut self, agent: Agent) {
         if !self.items.is_empty() {
-            self.items.push(Item::AgentChanged(agent.name.clone()));
+            self.items_mut().push(Item::AgentChanged(agent.name.clone()));
         }
         self.agent = agent;
         self.session = None;
+        self.import_history = false;
         self.config = SessionConfig::default();
     }
 
     pub fn has_default_title(&self) -> bool {
-        self.items.is_empty() && self.title == "Новый чат"
+        !self.import_history && self.items.is_empty() && self.title == "Новый чат"
     }
 
     pub fn display_title(&self) -> &str {
@@ -334,30 +453,32 @@ impl Chat {
             title: "Новый чат".into(),
             agent,
             session: None,
+            import_history: false,
             config: SessionConfig::default(),
             handoff: String::new(),
             compacted_through: 0,
             sent_text_bytes: 0,
             reported_usage: None,
             draft: DraftRecord::default(),
-            items: Vec::new(),
+            items: Arc::default(),
         }
     }
 
     pub fn append(&mut self, role: Role, text: &str) {
         self.updated = time::OffsetDateTime::now_utc().unix_timestamp();
+        let items = self.items_mut();
         if let Some(Item::Text {
             role: last_role,
             text: last,
             ..
-        }) = self.items.last_mut()
+        }) = items.last_mut()
             && *last_role == role
             && role != Role::User
             && role != Role::Notice
         {
             last.push_str(text);
         } else {
-            self.items.push(Item::Text {
+            items.push(Item::Text {
                 role,
                 text: text.into(),
                 files: Vec::new(),
@@ -691,13 +812,13 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ReportedUsage {
     pub turns: u64,
     pub tokens: u64,
 }
 
-#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftRecord {
     pub text: String,
     pub files: Vec<PathBuf>,
@@ -723,7 +844,7 @@ pub enum Role {
     Notice,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum Item {
     AgentChanged(String),
     Text {
@@ -732,18 +853,19 @@ pub enum Item {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<MessageFile>,
     },
-    Tool(Tool),
+    // A write to a snapshotted chat must not copy past tools' output and diffs.
+    Tool(Arc<Tool>),
     Plan(Vec<Step>),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MessageFile {
     Name(String),
     Inline {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        preview: Option<String>,
+        preview: Option<Arc<str>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preview_text: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -754,6 +876,22 @@ pub enum MessageFile {
 }
 
 impl MessageFile {
+    pub fn image(source: &str, at: usize) -> Self {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let preview = STANDARD
+            .decode(source)
+            .ok()
+            .and_then(|bytes| crate::attachment::make_preview(&bytes))
+            .map(Arc::from);
+        Self::Inline {
+            name: tr("Изображение.png", "Image.png").into(),
+            preview,
+            preview_text: None,
+            directory: false,
+            inline_at: Some(at),
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::Name(name) | Self::Inline { name, .. } => name,
@@ -793,7 +931,7 @@ impl From<&crate::attachment::Attachment> for MessageFile {
         if file.preview.is_some() || preview_text.is_some() || file.inline_at.is_some() {
             Self::Inline {
                 name,
-                preview: file.preview.as_deref().map(str::to_owned),
+                preview: file.preview.clone(),
                 preview_text,
                 directory: file.is_directory(),
                 inline_at: file.inline_at,
@@ -804,7 +942,7 @@ impl From<&crate::attachment::Attachment> for MessageFile {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Tool {
     pub id: String,
     pub title: String,
@@ -812,7 +950,7 @@ pub struct Tool {
     pub content: Vec<ToolContent>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum ToolContent {
     Text(String),
     Diff {
@@ -822,7 +960,7 @@ pub enum ToolContent {
     },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Step {
     pub content: String,
     pub status: String,
@@ -834,6 +972,14 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn is_new(&self) -> bool {
+        matches!(self.path.try_exists(), Ok(false))
+    }
+
+    pub fn directory(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
+    }
+
     pub fn locate() -> io::Result<Self> {
         Self::open(&Self::data_dir()?)
     }
@@ -877,8 +1023,15 @@ impl Store {
 
     pub fn load(&self) -> io::Result<State> {
         match fs::File::open(&self.path) {
-            Ok(file) => {
-                let mut state: State = serde_json::from_reader(io::BufReader::new(file))?;
+            Ok(mut file) => {
+                // Slice parsing is faster, but don't buffer a second copy of a huge history.
+                let mut state: State = if file.metadata()?.len() <= 128 * 1024 * 1024 {
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes)?;
+                    serde_json::from_slice(&bytes)?
+                } else {
+                    serde_json::from_reader(io::BufReader::new(file))?
+                };
                 if state.settings.turbo.is_none() {
                     let turbo = state
                         .chat_groups()
@@ -896,10 +1049,9 @@ impl Store {
     }
 
     pub fn save(&self, state: &State) -> io::Result<()> {
-        let parent = self.path.parent().unwrap_or(Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(self.directory())?;
         {
-            let mut writer = io::BufWriter::new(file.as_file_mut());
+            let mut writer = io::BufWriter::with_capacity(128 * 1024, file.as_file_mut());
             serde_json::to_writer(&mut writer, state)?;
             writer.flush()?;
         }
@@ -933,7 +1085,7 @@ mod tests {
 
         chat.handoff = "Previous context\n".into();
         assert!(chat.has_context());
-        chat.items.push(Item::Text {
+        chat.items_mut().push(Item::Text {
             role: Role::User,
             text: "Review this file".into(),
             files: vec![MessageFile::Name("notes.txt".into())],
@@ -1008,10 +1160,10 @@ mod tests {
     fn automatic_compaction_counts_tool_output_without_usage_reports() {
         let mut chat = Chat::new(presets()[0].clone());
         chat.append(Role::User, "x");
-        chat.items.push(Item::Tool(Tool {
+        chat.items_mut().push(Item::Tool(Arc::new(Tool {
             content: vec![ToolContent::Text("x".repeat(64 * 1024 - 2))],
             ..Default::default()
-        }));
+        })));
         assert!(!chat.should_compact(None));
         chat.append(Role::Agent, "x");
         assert!(chat.should_compact(Some((0, 0))));
@@ -1046,18 +1198,18 @@ mod tests {
         chat.sent_text_bytes = 900;
         chat.append(Role::User, "Continue this task");
         chat.append(Role::Agent, "Ready to finish");
-        chat.items.push(Item::Plan(vec![Step {
+        chat.items_mut().push(Item::Plan(vec![Step {
             content: "Run tests".into(),
             status: "pending".into(),
         }]));
-        chat.items.push(Item::Tool(Tool {
+        chat.items_mut().push(Item::Tool(Arc::new(Tool {
             content: vec![ToolContent::Diff {
                 path: "src/main.rs".into(),
                 old: None,
                 new: "diff contents".into(),
             }],
             ..Default::default()
-        }));
+        })));
         let new = chat.fork();
         assert_ne!(new.id, chat.id);
         assert!(new.session.is_none());

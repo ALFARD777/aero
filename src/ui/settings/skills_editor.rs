@@ -5,6 +5,7 @@ use super::{
 use crate::{
     locale::tr,
     skills::{self, Download, Skill},
+    ui::menu::{self, Placement},
 };
 use eframe::egui::{self, Align, Layout, Ui, vec2};
 use std::{
@@ -126,9 +127,8 @@ impl Editor {
             self.dismiss_confirmation();
         }
         let mut local = None;
-        egui::Popup::menu(add).show(|ui| {
-            ui.set_width(196.0);
-            if ui.button(tr("Из папки…", "From folder…")).clicked() {
+        menu::show(add, Placement::Below, 242.0, |menu| {
+            if menu.add(menu::action(Icon::Folder, tr("Из папки…", "From folder…"))).clicked() {
                 local = rfd::FileDialog::new()
                     .set_title(tr(
                         "Выберите папку с файлом SKILL.md",
@@ -136,10 +136,9 @@ impl Editor {
                     ))
                     .pick_folder()
                     .map(|path| (path, false));
-                ui.close();
             }
-            if ui
-                .button(tr("Из файла SKILL.md…", "From SKILL.md file…"))
+            if menu
+                .add(menu::action(Icon::File, tr("Из файла SKILL.md…", "From SKILL.md file…")))
                 .clicked()
             {
                 local = rfd::FileDialog::new()
@@ -147,13 +146,12 @@ impl Editor {
                     .add_filter(tr("Markdown", "Markdown"), &["md"])
                     .pick_file()
                     .map(|path| (path, true));
-                ui.close();
             }
-            if ui.button(tr("С GitHub…", "From GitHub…")).clicked() {
+            menu.separator();
+            if menu.add(menu::action(Icon::Link, tr("С GitHub…", "From GitHub…"))).clicked() {
                 self.url = Some(String::new());
                 self.focus_url = true;
                 self.error = None;
-                ui.close();
             }
         });
         if let Some((path, standalone)) = local {

@@ -105,7 +105,7 @@ fn metadata_field(text: &str, field: &str) -> String {
     String::new()
 }
 
-fn is_link(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -198,7 +198,7 @@ pub(crate) fn install(root: &Path, source: &Path, standalone: bool) -> Result<()
     fs::rename(stage.path(), &destination).map_err(io_error)
 }
 
-fn copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
+pub(crate) fn copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
     let mut pending = vec![(source.to_owned(), destination.to_owned())];
     while let Some((source, destination)) = pending.pop() {
         for entry in fs::read_dir(source).map_err(io_error)? {

@@ -1,9 +1,12 @@
 mod chrome;
 mod conversation;
 mod desktop;
+mod dictation;
 mod files;
+mod folders;
 mod git_view;
 mod markdown;
+mod menu;
 mod settings;
 mod subagents;
 mod terminal;
@@ -13,7 +16,7 @@ use crate::{
     acp::{self, Action, AuthMethod, Config, Connection, Event, Launch, Permission, SlashCommand},
     attachment::{Attachment, AttachmentMode, Prompt},
     locale::{set_language, tr},
-    model::{self, Agent, DraftRecord, Item, Project, Role, State, Store, Tool},
+    model::{self, Agent, DraftRecord, Item, Project, Role, State, Store},
     notify::{self, Kind},
     quota::{Limit, Provider},
 };
@@ -22,8 +25,9 @@ use eframe::egui::{self, Context, Key, Modifiers, Vec2};
 use egui_commonmark::CommonMarkCache;
 use std::{
     collections::{HashMap, VecDeque},
+    io,
     path::PathBuf,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -121,11 +125,26 @@ impl Runtime {
     }
 
     fn blocks_archive(&self) -> bool {
-        self.busy()
+        self.agent_working()
             || self.configuring
             || !self.permissions.is_empty()
-            || !self.queued_prompts.is_empty()
-            || self.subagents.working()
+            || self.next_agent.is_some()
+    }
+
+    fn reset_connection(&mut self) {
+        self.connection = None;
+        self.connection_attempted = false;
+        self.generation = None;
+        self.connecting = false;
+        self.installing = None;
+        self.auth = None;
+        self.context_usage = None;
+        self.session_cost = None;
+        self.options.clear();
+        self.commands.clear();
+        self.background_process = false;
+        self.workspace_trust = None;
+        self.error = None;
     }
 
     fn needs_input(&self) -> bool {
@@ -154,7 +173,14 @@ enum Command {
     EditBranch(Uuid, usize),
     Open,
     OpenProject(PathBuf),
+    OpenInFolder(Uuid),
     CloseProject(Uuid),
+    NewFolder(Option<Uuid>),
+    EditFolder(Uuid),
+    ToggleFolder(Uuid),
+    SwapFolders(usize, usize),
+    RemoveFolder(Uuid),
+    MoveProject(Uuid, Option<Uuid>),
     NewStandalone,
     New(Uuid),
     Fork(Uuid, Uuid),
@@ -171,6 +197,8 @@ enum Command {
 enum Dialog {
     HomeUnavailable,
     ProjectUnavailable(PathBuf),
+    Folder(folders::Editor),
+    RemoveFolder(Uuid),
     Rename(Uuid, String),
     Remove(Uuid, String),
     RemoveProject(Uuid, String),
@@ -181,16 +209,19 @@ pub struct Aero {
     files: files::Files,
     terminal: terminal::Terminal,
     state: State,
-    store: Option<Store>,
+    store: Option<Arc<Store>>,
     save_at: Option<Instant>,
+    pending_save: Option<mpsc::Receiver<io::Result<()>>>,
     storage_error: Option<String>,
     runtime: HashMap<Uuid, Runtime>,
     quotas: HashMap<Provider, AccountQuota>,
     drafts: HashMap<Uuid, Draft>,
     focus_input: bool,
     start_message: String,
+    dictation: dictation::Dictation,
     search_focus: bool,
     search: String,
+    reveal_folder: Option<Uuid>,
     sidebar: bool,
     git_view: git_view::GitView,
     history_open: bool,
@@ -323,7 +354,11 @@ impl Aero {
                     )),
                 ),
             };
-        Self::with_state(&cc.egui_ctx, state, store, storage_error)
+        let mut app = Self::with_state(&cc.egui_ctx, state, store, storage_error);
+        if app.store.as_ref().is_some_and(|store| store.is_new()) {
+            app.settings_view.offer_import();
+        }
+        app
     }
 
     fn with_state(
@@ -342,16 +377,19 @@ impl Aero {
             files: Default::default(),
             terminal: Default::default(),
             state,
-            store,
+            store: store.map(Arc::new),
             storage_error,
             runtime: HashMap::new(),
             quotas: HashMap::new(),
             drafts: HashMap::new(),
             save_at: None,
+            pending_save: None,
             focus_input: false,
             start_message: String::new(),
+            dictation: Default::default(),
             search_focus: false,
             search: String::new(),
+            reveal_folder: None,
             sidebar: true,
             git_view: git_view::GitView::default(),
             history_open: false,
@@ -381,20 +419,71 @@ impl Aero {
     }
 
     fn changed(&mut self) {
-        self.desktop.invalidate_search();
+        self.desktop.invalidate_commands();
         self.save_at
             .get_or_insert_with(|| Instant::now() + Duration::from_millis(450));
     }
 
-    fn persist(&mut self) {
+    fn save_result(&mut self, result: io::Result<()>) {
+        self.storage_error = result.err().map(|err| {
+            format!(
+                "{} {err}",
+                tr("Не удалось сохранить историю.", "Could not save history.")
+            )
+        });
+    }
+
+    fn autosave(&mut self, ctx: &Context) {
+        // Only one writer at a time. Changes during a write keep their own deadline.
+        if let Some(pending) = &self.pending_save {
+            let result = match pending.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(error) => Err(io::Error::other(error)),
+            };
+            self.pending_save = None;
+            self.save_result(result);
+            ctx.request_repaint();
+        }
+        let Some(at) = self.save_at else { return };
+        if let Some(delay) = at.checked_duration_since(Instant::now()) {
+            ctx.request_repaint_after(delay);
+            return;
+        }
         self.save_at = None;
-        if let Some(store) = &self.store {
-            self.storage_error = store.save(&self.state).err().map(|err| {
-                format!(
-                    "{} {err}",
-                    tr("Не удалось сохранить историю.", "Could not save history.")
-                )
-            });
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let snapshot = self.state.clone();
+        let (send, receive) = mpsc::channel();
+        let repaint = ctx.clone();
+        match std::thread::Builder::new().spawn(move || {
+            let result = store.save(&snapshot);
+            drop(snapshot);
+            drop(store);
+            let _ = send.send(result);
+            repaint.request_repaint();
+        }) {
+            Ok(_) => self.pending_save = Some(receive),
+            Err(error) => {
+                self.save_result(Err(error));
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn persist(&mut self) {
+        if let Some(pending) = self.pending_save.take() {
+            self.save_result(
+                pending
+                    .recv()
+                    .unwrap_or_else(|error| Err(io::Error::other(error))),
+            );
+        }
+        if (self.save_at.take().is_some() || self.storage_error.is_some())
+            && let Some(store) = &self.store
+        {
+            self.save_result(store.save(&self.state));
         }
     }
 
@@ -495,6 +584,16 @@ impl Aero {
                         self.changed();
                     }
                 }
+                Event::ImportedHistory(items) => {
+                    if let Some(chat) = self.chat_mut(id)
+                        && std::mem::take(&mut chat.import_history)
+                    {
+                        chat.items_mut().splice(..0, items);
+                        self.desktop.history_matches.remove(&id);
+                        self.transcript_layout.invalidate(id);
+                        self.changed();
+                    }
+                }
                 Event::SentText(bytes) => {
                     if let Some(chat) = self.chat_mut(id) {
                         chat.sent_text_bytes = chat.sent_text_bytes.saturating_add(bytes);
@@ -528,55 +627,16 @@ impl Aero {
                     }
                 }
                 Event::Tool(value) => {
-                    if let Some(tool_id) = value["toolCallId"].as_str()
-                        && let Some(chat) = self.chat_mut(id)
+                    if let Some(chat) = self.chat_mut(id)
+                        && acp::update_tool(chat.items_mut(), &value)
                     {
-                        let existing = chat
-                            .items
-                            .iter_mut()
-                            .rev()
-                            .take_while(|item| {
-                                !matches!(
-                                    item,
-                                    Item::Text {
-                                        role: Role::User,
-                                        ..
-                                    }
-                                )
-                            })
-                            .find_map(|item| match item {
-                                Item::Tool(tool) if tool.id == tool_id => Some(tool),
-                                _ => None,
-                            });
-                        let tool = match existing {
-                            Some(tool) => tool,
-                            None => {
-                                chat.items.push(Item::Tool(Tool {
-                                    id: tool_id.into(),
-                                    ..Default::default()
-                                }));
-                                let Some(Item::Tool(tool)) = chat.items.last_mut() else {
-                                    unreachable!()
-                                };
-                                tool
-                            }
-                        };
-                        if let Some(title) = value["title"].as_str() {
-                            tool.title = title.into();
-                        }
-                        if let Some(status) = value["status"].as_str() {
-                            tool.status = status.into();
-                        }
-                        if value["content"].is_array() {
-                            tool.content = acp::tool_content(&value["content"]);
-                        }
                         self.changed();
                     }
                 }
                 Event::Plan(steps) => {
                     if let Some(chat) = self.chat_mut(id) {
-                        if let Some(Item::Plan(plan)) = chat
-                            .items
+                        let items = chat.items_mut();
+                        if let Some(Item::Plan(plan)) = items
                             .iter_mut()
                             .rev()
                             .take_while(|item| {
@@ -592,7 +652,7 @@ impl Aero {
                         {
                             *plan = steps;
                         } else {
-                            chat.items.push(Item::Plan(steps));
+                            items.push(Item::Plan(steps));
                         }
                         self.changed();
                     }
@@ -769,13 +829,14 @@ impl Aero {
         all_done.filter(|_| !self.runtime.values().any(Runtime::agent_working))
     }
 
-    fn open_project(&mut self) {
+    fn open_project(&mut self, destination: Option<Uuid>) {
+        self.dictation.cancel();
         if let Some(path) = rfd::FileDialog::new().pick_folder() {
-            self.open_project_path(path);
+            self.open_project_path(path, destination);
         }
     }
 
-    fn open_project_path(&mut self, path: PathBuf) {
+    fn open_project_path(&mut self, path: PathBuf, destination: Option<Uuid>) {
         let Ok(folder) = dunce::canonicalize(&path) else {
             self.dialog = Some(Dialog::ProjectUnavailable(path));
             return;
@@ -798,17 +859,15 @@ impl Aero {
                 .iter()
                 .position(|project| project.path == path || project.path == folder)
                 .map(|index| self.state.closed_projects.remove(index))
-                .unwrap_or_else(|| Project {
-                    id: Uuid::new_v4(),
-                    path: folder,
-                    collapsed: false,
-                    last_chat: None,
-                    chats: Vec::new(),
-                });
+                .unwrap_or_else(|| Project::new(folder));
             let index = self.state.projects.len();
             self.state.projects.push(project);
             index
         };
+        if let Some(id) = destination {
+            self.state.move_project(self.state.projects[index].id, Some(id));
+            self.reveal_folder = Some(id);
+        }
         let project = &mut self.state.projects[index];
         project.collapsed = false;
         let id = project.id;
@@ -839,20 +898,11 @@ impl Aero {
 
     fn open_standalone_chat(&mut self) {
         if self.state.standalone.is_none() {
-            let Some(path) = directories::BaseDirs::new()
-                .and_then(|dirs| dunce::canonicalize(dirs.home_dir()).ok())
-                .filter(|path| path.is_dir())
-            else {
+            let Some(group) = Project::standalone() else {
                 self.dialog = Some(Dialog::HomeUnavailable);
                 return;
             };
-            self.state.standalone = Some(Project {
-                id: Uuid::new_v4(),
-                path,
-                collapsed: false,
-                last_chat: None,
-                chats: Vec::new(),
-            });
+            self.state.standalone = Some(group);
         }
         if let Some(group) = &self.state.standalone {
             self.apply(Command::New(group.id));
@@ -899,11 +949,41 @@ impl Aero {
                     self.apply(Command::Select(selection.0, selection.1));
                 }
             }
-            Command::Open => self.open_project(),
-            Command::OpenProject(path) => self.open_project_path(path),
+            Command::Open => self.open_project(None),
+            Command::OpenProject(path) => self.open_project_path(path, None),
+            Command::OpenInFolder(id) => self.open_project(Some(id)),
             Command::CloseProject(id) => {
                 if let Some(project) = self.take_open_project(id) {
                     self.state.closed_projects.insert(0, project);
+                    self.changed();
+                }
+            }
+            Command::NewFolder(project) => {
+                self.dialog = Some(Dialog::Folder(folders::Editor::new(
+                    self.state.settings.accent,
+                    project,
+                )));
+            }
+            Command::EditFolder(id) => {
+                if let Some(folder) = self.state.folders.iter().find(|f| f.id == id) {
+                    self.dialog = Some(Dialog::Folder(folders::Editor::edit(folder.clone())));
+                }
+            }
+            Command::ToggleFolder(id) => {
+                if let Some(folder) = self.state.folders.iter_mut().find(|f| f.id == id) {
+                    folder.collapsed = !folder.collapsed;
+                    self.changed();
+                }
+            }
+            Command::SwapFolders(from, to) => {
+                self.state.folders.swap(from, to);
+                self.reveal_folder = Some(self.state.folders[to].id);
+                self.changed();
+            }
+            Command::RemoveFolder(id) => self.dialog = Some(Dialog::RemoveFolder(id)),
+            Command::MoveProject(id, folder) => {
+                if self.state.move_project(id, folder) {
+                    self.reveal_folder = folder;
                     self.changed();
                 }
             }
@@ -988,6 +1068,11 @@ impl Aero {
                 if !self.runtime.get(&chat).is_some_and(Runtime::blocks_archive)
                     && self.state.archive_chat(project, chat)
                 {
+                    if let Some(runtime) = self.runtime.get_mut(&chat)
+                        && runtime.connecting
+                    {
+                        runtime.reset_connection();
+                    }
                     if let Some(title) = self.chat_mut(chat).map(|chat| chat.display_title().to_owned()) {
                         self.desktop.toast(Notice::Archived, title, Some((project, chat)));
                     }
@@ -1025,6 +1110,7 @@ impl Aero {
         }
         self.runtime.remove(&id);
         self.drafts.remove(&id);
+        self.desktop.history_matches.remove(&id);
         self.changed();
     }
 
@@ -1038,6 +1124,7 @@ impl Aero {
         for chat in &project.chats {
             self.runtime.remove(&chat.id);
             self.drafts.remove(&chat.id);
+            self.desktop.history_matches.remove(&chat.id);
         }
         if self.state.active_project == Some(id) {
             let next = self
@@ -1106,17 +1193,7 @@ impl Aero {
             return;
         }
         chat.compact();
-        let runtime = self.runtime.get_mut(&id).unwrap();
-        runtime.connection = None;
-        runtime.connection_attempted = false;
-        runtime.generation = None;
-        runtime.context_usage = None;
-        runtime.session_cost = None;
-        runtime.options.clear();
-        runtime.commands.clear();
-        runtime.background_process = false;
-        runtime.workspace_trust = None;
-        runtime.error = None;
+        self.runtime.get_mut(&id).unwrap().reset_connection();
         self.changed();
     }
 
@@ -1151,6 +1228,7 @@ impl Aero {
                 data_dir,
                 agent: chat.agent.clone(),
                 saved: chat.session.clone(),
+                import_history: chat.import_history,
                 config: chat.config.clone(),
                 context: chat.recovery_context(runtime.pending_prompt.is_some()),
                 turbo: self.state.settings.turbo(),
@@ -1297,7 +1375,7 @@ impl Aero {
                 title_job = Some((chat.agent.clone(), subject));
                 chat.title = acp::short_title(&line);
             }
-            chat.items.push(Item::Text {
+            chat.items_mut().push(Item::Text {
                 role: Role::User,
                 text: prompt.text,
                 files,
@@ -1313,11 +1391,14 @@ impl Aero {
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
-        if self.desktop.palette || self.desktop.find {
+        if self.desktop.palette || self.desktop.find || self.git_view.confirming() {
             return;
         }
         if self.settings_view.open {
             self.settings_shortcuts(ctx);
+            return;
+        }
+        if egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(Key::Escape)) {
             return;
         }
         if self.dialog.is_some() {
@@ -1326,7 +1407,14 @@ impl Aero {
             }
             return;
         }
-        if self.sidebar && !self.search.is_empty() && !egui::Popup::is_any_open(ctx)
+        if self.dictation.active()
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.dictation.cancel();
+            self.focus_input = true;
+            return;
+        }
+        if self.sidebar && !self.search.is_empty()
             && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
         {
             self.clear_sidebar_search();
@@ -1337,6 +1425,7 @@ impl Aero {
             return;
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::O)) {
+            egui::Popup::close_all(ctx);
             self.apply(Command::Open);
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
@@ -1414,6 +1503,31 @@ impl Aero {
                         ui.label(path.display().to_string());
                     });
             }
+            Dialog::Folder(editor) => {
+                let response = editor.show(ctx, &self.state);
+                keep = !response.should_close();
+                if response.inner {
+                    self.reveal_folder = Some(editor.folder.id);
+                    self.state.save_folder(editor.folder.clone());
+                    self.sidebar = true;
+                    self.history_open = false;
+                    self.clear_sidebar_search();
+                    self.changed();
+                    keep = false;
+                }
+            }
+            Dialog::RemoveFolder(id) => {
+                let Some(folder) = self.state.folders.iter().find(|f| f.id == *id) else {
+                    return;
+                };
+                let response = folders::confirm_removal(ctx, folder);
+                keep = !response.should_close();
+                if response.inner {
+                    self.state.folders.retain(|f| f.id != *id);
+                    self.changed();
+                    keep = false;
+                }
+            }
             Dialog::Rename(id, title) => {
                 let mut saved = false;
                 egui::Window::new(tr("Переименовать чат", "Rename chat"))
@@ -1477,6 +1591,7 @@ impl Aero {
                     remove = ui.button(tr("Убрать проект", "Remove project")).clicked();
                 });
                 if remove {
+                    self.state.move_project(*id, None);
                     if self.take_open_project(*id).is_some() {
                         self.changed();
                     }
@@ -1529,22 +1644,17 @@ impl eframe::App for Aero {
             );
         }
         self.overlays(ctx);
+        self.poll_dictation(ctx);
         chrome::update_hover_cursor(ctx);
 
-        if let Some(at) = self.save_at {
-            if let Some(delay) = at.checked_duration_since(Instant::now()) {
-                ctx.request_repaint_after(delay);
-            } else {
-                self.persist();
-            }
-        }
+        self.autosave(ctx);
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.dictation.cancel();
         self.runtime.clear();
-        if self.save_at.is_some() {
-            self.persist();
-        }
+        self.finish_import(None);
+        self.persist();
     }
 }
 
@@ -1553,16 +1663,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closing_during_autosave_keeps_the_latest_streamed_reply() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut app = Aero::with_state(&ctx, State::default(), Some(store), None);
+        app.apply(Command::OpenProject(dir.path().into()));
+        let id = app.state.selected.unwrap();
+        app.chat_mut(id).unwrap().append(Role::Agent, "First");
+        app.save_at = Some(Instant::now());
+        app.autosave(&ctx);
+        assert!(app.pending_save.is_some());
+
+        app.chat_mut(id).unwrap().append(Role::Agent, " and last");
+        app.changed();
+        eframe::App::on_exit(&mut app, None);
+        assert!(app.storage_error.is_none());
+        drop(app);
+
+        let restored = Store::open(dir.path()).unwrap().load().unwrap();
+        assert!(matches!(
+            &restored.projects[0].chats[0].items[..],
+            [Item::Text { text, .. }] if text == "First and last"
+        ));
+    }
+
+    #[test]
     fn opening_a_folder_moves_the_start_message_into_a_new_draft() {
         let ctx = Context::default();
         let mut app = Aero::with_state(&ctx, State::default(), None, None);
         let dir = tempfile::tempdir().unwrap();
-        app.open_project_path(dir.path().into());
+        app.apply(Command::OpenProject(dir.path().into()));
         let original = app.state.selected.unwrap();
         app.chat_mut(original).unwrap().append(model::Role::User, "Previous question");
         app.apply(Command::CloseProject(app.state.active_project.unwrap()));
         app.start_message = "Keep these notes".into();
-        app.open_project_path(dir.path().into());
+        app.apply(Command::OpenProject(dir.path().into()));
         let new = app.state.selected.unwrap();
         assert_ne!(new, original);
         assert!(app.start_message.is_empty());
@@ -1966,6 +2102,51 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     }
 
     #[test]
+    fn project_folder_moves_survive_closing_and_reopening_a_workspace() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut app = Aero::with_state(&ctx, State::default(), Some(store), None);
+        let first = Uuid::new_v4();
+        app.state.save_folder(model::ProjectFolder {
+            id: first,
+            name: "Work".into(),
+            icon: model::FolderIcon::Briefcase,
+            color: model::DEFAULT_ACCENT,
+            collapsed: false,
+            projects: Default::default(),
+        });
+        app.open_project_path(dir.path().into(), Some(first));
+        let project = app.state.active_project.unwrap();
+        let chat = app.state.selected.unwrap();
+        app.chat_mut(chat).unwrap().draft.text = "Keep this draft".into();
+        let mut folder = app.state.folder_for(project).unwrap().clone();
+        folder.id = Uuid::new_v4();
+        folder.name = "Personal".into();
+        folder.icon = model::FolderIcon::House;
+        folder.color = [12, 93, 194];
+        let second = folder.id;
+        app.state.save_folder(folder);
+        app.apply(Command::CloseProject(project));
+        app.apply(Command::ToggleFolder(second));
+        app.persist();
+        drop(app);
+
+        let state = Store::open(dir.path()).unwrap().load().unwrap();
+        assert!(state.folders[0].projects.is_empty());
+        let folder = state.folder_for(project).unwrap();
+        assert_eq!(folder.id, second);
+        assert_eq!(folder.color, [12, 93, 194]);
+        assert!(folder.collapsed && folder.icon == model::FolderIcon::House);
+        let mut app = Aero::with_state(&ctx, state, None, None);
+        app.apply(Command::OpenProject(dir.path().into()));
+        assert!(!app.state.folder_for(project).unwrap().collapsed);
+        assert_eq!(app.state.selected, Some(chat));
+        assert_eq!(app.chat_mut(chat).unwrap().draft.text, "Keep this draft");
+        assert_eq!(app.state.projects[0].path, dunce::canonicalize(dir.path()).unwrap());
+    }
+
+    #[test]
     fn recently_closed_projects_survive_reload_and_restore_their_chats() {
         let ctx = Context::default();
         let mut app = Aero::with_state(&ctx, State::default(), None, None);
@@ -2176,6 +2357,46 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     }
 
     #[test]
+    fn archiving_interrupts_a_background_connection_but_not_a_submitted_prompt() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = Aero::with_state(&ctx, State::default(), None, None);
+        app.apply(Command::OpenProject(dir.path().into()));
+        let project = app.state.active_project.unwrap();
+        let id = app.state.selected.unwrap();
+        let chat = app.chat_mut(id).unwrap();
+        chat.title = "Existing chat".into();
+        chat.session = Some("saved".into());
+        chat.agent = Agent {
+            id: "waiting".into(),
+            name: "Waiting".into(),
+            program: "node".into(),
+            args: vec!["-e".into(), "process.stdin.resume()".into()],
+        };
+        app.fill_composer("Keep this draft".into());
+        app.auto_connect_selected(&ctx);
+        let generation = app.runtime[&id].generation.unwrap();
+
+        app.apply(Command::Archive(project, id));
+        assert!(app.chat_mut(id).unwrap().archived);
+        let (source, attempt, event) = app.receive.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!((source, attempt), (id, generation));
+        assert!(matches!(event, Event::Disconnected(None)));
+        app.send.send((id, generation, Event::Session("late".into()))).unwrap();
+        app.events(&ctx);
+        assert_eq!(app.chat_mut(id).unwrap().session.as_deref(), Some("saved"));
+
+        app.apply(Command::Select(project, id));
+        app.auto_connect_selected(&ctx);
+        assert_ne!(app.runtime[&id].generation.unwrap(), generation);
+        assert_eq!(app.drafts[&id].prompt.text, "Keep this draft");
+        app.submit(&ctx, id, dir.path().into());
+        app.apply(Command::Archive(project, id));
+        assert!(!app.chat_mut(id).unwrap().archived);
+        assert_eq!(app.runtime[&id].pending_prompt.as_ref().unwrap().text, "Keep this draft");
+    }
+
+    #[test]
     fn automatically_attempts_only_the_selected_chat_and_does_not_loop_on_failure() {
         let ctx = Context::default();
         let dir = tempfile::tempdir().unwrap();
@@ -2334,6 +2555,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
                 data_dir: dir.path().to_owned(),
                 agent: app.chat_mut(id).unwrap().agent.clone(),
                 saved: None,
+                import_history: false,
                 config: Default::default(),
                 context: String::new(),
                 turbo: false,

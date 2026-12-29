@@ -1,6 +1,6 @@
 [package]
 name = "aero"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [build-dependencies]
@@ -22,21 +22,28 @@ lucide-icons = "1.95"
 percent-encoding = "2"
 portable-pty = "0.9"
 rfd = "0.15"
-serde = { version = "1", features = ["derive"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+serde_json_lenient = "0.2"
 tempfile = "3"
-time = { version = "0.3", features = ["local-offset"] }
+time = { version = "0.3", features = ["local-offset", "parsing"] }
 url = "2"
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
 vt100 = "0.16"
+zstd = { version = "0.14", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+flate2 = "1"
 getrandom = "0.3"
 http-auth = { version = "0.1", default-features = false }
 semver = "1"
 sha2 = "0.10"
+tinyasr = "0.1"
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+wasapi = "0.29"
 windows = { version = "0.61", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_WinRT"] }
+windows-core = "0.101"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]

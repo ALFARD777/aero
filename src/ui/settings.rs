@@ -1,7 +1,9 @@
 mod appearance;
+mod import;
 mod mcp_editor;
 mod skills_editor;
 
+pub(super) use appearance::accents;
 use super::{
     Aero,
     chrome::{
@@ -28,9 +30,16 @@ pub(super) struct SettingsView {
     agent_form: Option<AgentForm>,
     mcp: mcp_editor::Editor,
     skills: skills_editor::Editor,
+    import: import::Editor,
 }
 
 impl SettingsView {
+    pub(super) fn offer_import(&mut self) {
+        self.import.first_run = true;
+        self.select(Tab::Import);
+        self.open = true;
+    }
+
     pub(super) fn open(&mut self) {
         self.mcp.refresh_on_open();
         self.skills.refresh();
@@ -40,7 +49,7 @@ impl SettingsView {
 
     fn dismiss_confirmation(&mut self) -> bool {
         match self.tab {
-            Tab::Appearance => false,
+            Tab::Appearance | Tab::Import => false,
             #[cfg(all(windows, target_arch = "x86_64"))]
             Tab::Updates => false,
             Tab::Agents => self
@@ -57,6 +66,9 @@ impl SettingsView {
             self.dismiss_confirmation();
             self.mcp.leave();
             self.tab = tab;
+            if tab == Tab::Import {
+                self.import.discover();
+            }
         }
     }
 
@@ -76,6 +88,7 @@ enum Tab {
     Mcp,
     #[cfg(all(windows, target_arch = "x86_64"))]
     Updates,
+    Import,
 }
 
 fn tabs() -> impl ExactSizeIterator<Item = (Tab, Icon, &'static str, Key)> {
@@ -96,6 +109,7 @@ fn tabs() -> impl ExactSizeIterator<Item = (Tab, Icon, &'static str, Key)> {
             tr("Обновления", "Updates"),
             Key::Num5,
         ),
+        (Tab::Import, Icon::Archive, tr("Импорт", "Import"), Key::Num6),
     ]
     .into_iter()
 }
@@ -112,19 +126,38 @@ struct AgentForm {
 
 impl Aero {
     pub(super) fn close_settings(&mut self) {
+        if self.settings_view.import.busy() {
+            return;
+        }
+        if self.settings_view.import.first_run {
+            if self.store.as_ref().is_some_and(|store| store.is_new()) {
+                self.changed();
+                self.persist();
+            }
+            self.settings_view.import = Default::default();
+            self.settings_view.tab = Tab::Appearance;
+        }
         self.settings_view.close();
         self.focus_input = self.state.selected.is_some();
     }
 
     pub(super) fn settings_shortcuts(&mut self, ctx: &Context) {
-        self.settings_zoom_shortcuts(ctx);
-        if egui::Popup::is_any_open(ctx) {
+        if self.settings_view.import.busy() {
             return;
+        }
+        if !self.settings_view.import.first_run {
+            self.settings_zoom_shortcuts(ctx);
+            if egui::Popup::is_any_open(ctx) {
+                return;
+            }
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if !self.settings_view.dismiss_confirmation() {
                 self.close_settings();
             }
+            return;
+        }
+        if self.settings_view.import.first_run {
             return;
         }
         for (tab, _, _, key) in tabs() {
@@ -137,7 +170,9 @@ impl Aero {
     }
 
     pub(super) fn settings_page(&mut self, ctx: &Context) {
-        let wide = ctx.content_rect().width() >= 840.0;
+        self.finish_import(Some(ctx));
+        let first_run = self.settings_view.import.first_run;
+        let wide = !first_run && ctx.content_rect().width() >= 840.0;
         if wide {
             egui::SidePanel::left("settings-navigation")
                 .resizable(false)
@@ -147,7 +182,7 @@ impl Aero {
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| self.settings_navigation(ui, true));
                 });
-        } else {
+        } else if !first_run {
             egui::TopBottomPanel::top("settings-navigation-compact")
                 .show_separator_line(false)
                 .frame(
@@ -179,8 +214,15 @@ impl Aero {
     fn settings_panel(&mut self, ui: &mut Ui) {
         ui.set_min_size(ui.available_size());
         let tab = self.settings_view.tab;
+        let first_run = self.settings_view.import.first_run;
+        let space = if first_run {
+            ((ui.available_height() - self.settings_view.import.form_height()) * 0.45).max(8.0)
+        } else {
+            10.0
+        };
         let editing = match tab {
             Tab::Appearance => false,
+            Tab::Import => self.settings_view.import.showing_report(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             Tab::Updates => false,
             Tab::Agents => self.settings_view.agent_form.is_some(),
@@ -196,14 +238,15 @@ impl Aero {
                 } else {
                     12.0
                 };
-                let width = (ui.available_width() - 2.0 * inset).clamp(1.0, 800.0);
+                let maximum = if tab == Tab::Import { 560.0 } else { 800.0 };
+                let width = (ui.available_width() - 2.0 * inset).clamp(1.0, maximum);
                 ui.vertical_centered(|ui| {
                     ui.allocate_ui_with_layout(
                         vec2(width, 0.0),
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(width);
-                            ui.add_space(10.0);
+                            ui.add_space(space);
                             self.settings_content(ui, tab);
                             ui.add_space(12.0);
                         },
@@ -229,6 +272,7 @@ impl Aero {
         let writable = self.store.is_some();
         match tab {
             Tab::Appearance => self.appearance(ui),
+            Tab::Import => self.import_page(ui),
             #[cfg(all(windows, target_arch = "x86_64"))]
             Tab::Updates => self.updates(ui, writable),
             Tab::Agents => self.agents(ui, writable),
@@ -251,6 +295,9 @@ impl Aero {
     }
 
     fn settings_navigation(&mut self, ui: &mut Ui, wide: bool) {
+        if self.settings_view.import.busy() {
+            ui.disable();
+        }
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         let back = tr("Вернуться к чатам (Esc)", "Back to chats (Esc)");
         let response = if wide {
@@ -291,16 +338,18 @@ impl Aero {
             } else {
                 title
             };
-            let width = if wide {
-                ui.available_width()
+            let row = if !icons {
+                ui.spacing_mut().button_padding.x = 6.0;
+                ui.add(egui::Button::selectable(selected, label).corner_radius(8))
+            } else if wide {
+                chrome::navigation_row(ui, label, Some(kind), selected, ui.available_width())
             } else {
                 let font = FontId::new(13.5, FontFamily::Name("medium".into()));
                 let text = ui
                     .painter()
                     .layout_no_wrap(label.into(), font, text_color());
-                text.size().x + if icons { 44.0 } else { 24.0 }
+                chrome::navigation_row(ui, label, Some(kind), selected, text.size().x + 44.0)
             };
-            let row = chrome::navigation_row(ui, label, icons.then_some(kind), selected, width);
             if focus && selected {
                 row.request_focus();
             }
@@ -661,7 +710,7 @@ fn executable_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
     });
 }
 
-fn primary(ui: &mut Ui, enabled: bool, text: &str) -> Response {
+pub(super) fn primary(ui: &mut Ui, enabled: bool, text: &str) -> Response {
     ui.scope(|ui| {
         if !enabled {
             ui.visuals_mut().disabled_alpha = 0.75;
@@ -899,6 +948,7 @@ mod tests {
             "MCP",
             #[cfg(all(windows, target_arch = "x86_64"))]
             tr("Обновления", "Updates"),
+            tr("Импорт", "Import"),
         ] {
             assert!(
                 row.y_range()
@@ -915,6 +965,45 @@ mod tests {
         assert!(app.settings_view.tab == Tab::Agents);
         render(&mut app, vec![key(Key::Escape, Modifiers::NONE)]);
         assert!(!app.settings_view.open);
+    }
+
+    #[test]
+    fn first_run_can_be_skipped_and_import_reopened_without_selecting_an_agent() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("Zed");
+        let conversations = source.join("conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        std::fs::write(conversations.join("context.zed.json"),
+            r#"{"summary":"Example","text":"Hello","messages":[{"start":0,"metadata":{"role":"user"}}]}"#).unwrap();
+        let ctx = Context::default();
+        let store = Store::open(&temp.path().join("Aero")).unwrap();
+        let mut app = Aero::with_state(&ctx, store.load().unwrap(), Some(store), None);
+        app.settings_view.offer_import();
+        app.settings_view.import.source = Some(model::zed::Source::from_folder(source.clone()));
+        let render = render_settings(&ctx, vec2(680.0, 480.0));
+        let output = render(&mut app, vec![]);
+        visible_label(&output, tr("Перенести", "Import"));
+        visible_label(&output, tr("Пропустить", "Skip"));
+        render(&mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(!app.settings_view.open);
+        let store = app.store.as_ref().unwrap();
+        assert!(!store.is_new());
+        assert!(store.load().unwrap().standalone.is_none());
+        assert!(!store.directory().join("zed").exists());
+
+        render(&mut app, vec![key(Key::Comma, Modifiers::COMMAND)]);
+        render(&mut app, vec![key(Key::Num6, Modifiers::COMMAND)]);
+        app.settings_view.import.source = Some(model::zed::Source::from_folder(source));
+        let render = render_settings(&ctx, vec2(1080.0, 620.0));
+        let output = render(&mut app, vec![]);
+        click(&render, &mut app, visible_label(&output, tr("Перенести", "Import")).center());
+        app.finish_import(None);
+        app.persist();
+        let output = render(&mut app, vec![]);
+        visible_label(&output, tr("Перенесено в Aero", "Imported into Aero"));
+        let restored = app.store.as_ref().unwrap().load().unwrap();
+        assert!(restored.selected.is_none() && app.runtime.is_empty());
+        assert_eq!(restored.standalone.unwrap().chats[0].title, "Example");
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -980,6 +1069,25 @@ mod tests {
             assert_eq!(ctx.zoom_factor(), percent as f32 / 100.0);
             assert_eq!(app.state.settings.zoom, ctx.zoom_factor());
         }
+    }
+
+    #[test]
+    fn zoom_menu_returns_focus_and_navigates_from_the_current_scale() {
+        let ctx = Context::default();
+        let mut app = Aero::with_state(&ctx, Default::default(), None, None);
+        let render = render_settings(&ctx, vec2(1320.0, 820.0));
+        app.settings_view.open();
+        let output = render(&mut app, vec![]);
+        click(&render, &mut app, visible_label(&output, "100%").center());
+        let menu = render(&mut app, vec![]);
+        visible_label(&menu, "150%");
+        render(&mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(app.settings_view.open && !egui::Popup::is_any_open(&ctx));
+        for k in [Key::Enter, Key::ArrowDown, Key::Enter] {
+            render(&mut app, vec![key(k, Modifiers::NONE)]);
+        }
+        assert_eq!(app.state.settings.zoom, 1.1);
+        assert!(!egui::Popup::is_any_open(&ctx));
     }
 
     #[test]

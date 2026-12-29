@@ -2,7 +2,7 @@ use crate::locale::tr;
 use crate::{
     attachment::Prompt,
     mcp,
-    model::{Agent, Role, SessionConfig, Step, ToolContent},
+    model::{Agent, Item, MessageFile, Role, SessionConfig, Step, Tool, ToolContent},
     process::{self, AgentProcess},
     quota::{self, Limit, Provider},
     skills,
@@ -64,6 +64,7 @@ pub struct Launch {
     pub data_dir: PathBuf,
     pub agent: Agent,
     pub saved: Option<String>,
+    pub import_history: bool,
     pub config: SessionConfig,
     pub context: String,
     pub turbo: bool,
@@ -74,6 +75,7 @@ pub enum Event {
     #[cfg(windows)]
     Installing(Option<&'static str>),
     Session(String),
+    ImportedHistory(Vec<Item>),
     SentText(u64),
     TurnTokens(u64),
     TurnCost(String),
@@ -612,6 +614,7 @@ fn open<'a>(
         cancel_deadline: None,
         deadline: None,
         replay: false,
+        history: None,
         config_ready: true,
         startup_config: None,
         images: false,
@@ -681,6 +684,12 @@ fn run(
             .map_err(|error| error.classify_session_error(&launch.agent, &launch.cwd))
     };
     let mut loaded = false;
+    if launch.import_history && init["agentCapabilities"]["loadSession"] != true {
+        return Err(Failure::Other(tr(
+            "Этот агент не поддерживает загрузку истории из Zed.",
+            "This agent cannot load the history of a Zed session.",
+        ).into()));
+    }
     let session = loop {
         let setup = if let Some(saved) = &launch.saved
             && init["agentCapabilities"]["loadSession"].as_bool() == Some(true)
@@ -689,6 +698,7 @@ fn run(
             params["sessionId"] = json!(saved);
             rpc.session.clone_from(saved);
             rpc.replay = true;
+            rpc.history = launch.import_history.then(Vec::new);
             let result = session_call(&mut rpc, "session/load", params);
             rpc.replay = false;
             match result {
@@ -705,7 +715,7 @@ fn run(
                         (rpc.emit)(Event::SubagentsReset);
                     }
                     rpc.session.clear();
-                    if error["code"].as_i64() == Some(-32000) {
+                    if launch.import_history || error["code"].as_i64() == Some(-32000) {
                         Err(Failure::Rpc(error))
                     } else {
                         session_call(&mut rpc, "session/new", paths.clone())
@@ -730,6 +740,15 @@ fn run(
     let mut options = config_options(&session).or(rpc.startup_config.take());
     let errors = rpc.restore_config(&launch.config, &mut options)?;
     rpc.config_ready = true;
+    if let Some(items) = rpc.history.take() {
+        if items.is_empty() {
+            return Err(Failure::Other(tr(
+                "Агент не вернул историю чата из Zed. Попробуйте подключиться снова.",
+                "The agent did not return the Zed chat history. Try reconnecting.",
+            ).into()));
+        }
+        (rpc.emit)(Event::ImportedHistory(items));
+    }
     (rpc.emit)(Event::Session(rpc.session.clone()));
     if let Some(options) = options {
         (rpc.emit)(Event::Config(options));
@@ -788,6 +807,7 @@ struct Rpc<'a> {
     cancel_deadline: Option<Instant>,
     deadline: Option<Instant>,
     replay: bool,
+    history: Option<Vec<Item>>,
     config_ready: bool,
     startup_config: Option<Vec<Config>>,
     images: bool,
@@ -1202,7 +1222,11 @@ impl Rpc<'_> {
                             kind if !self.replay || matches!(kind,
                                 Some("available_commands_update" | "config_option_update" | "usage_update")) =>
                                 self.update(update),
-                            _ => {}
+                            _ => {
+                                if let Some(history) = self.history.as_mut() {
+                                    import_update(history, update);
+                                }
+                            }
                         }
                     }
                     (Some("session/request_permission"), Some(id))
@@ -1484,6 +1508,75 @@ fn parse_config(value: &Value) -> Option<Config> {
     })
 }
 
+fn import_update(items: &mut Vec<Item>, update: &Value) {
+    let role = match update["sessionUpdate"].as_str() {
+        Some("user_message_chunk") => Role::User,
+        Some("agent_message_chunk") => Role::Agent,
+        Some("tool_call" | "tool_call_update") => {
+            update_tool(items, update);
+            return;
+        }
+        Some("plan") => {
+            if let Ok(steps) = serde_json::from_value(update["entries"].clone()) {
+                items.push(Item::Plan(steps));
+            }
+            return;
+        }
+        _ => return,
+    };
+    let content = &update["content"];
+    let text = content["text"].as_str().or_else(|| content["resource"]["text"].as_str());
+    let image = content["data"].as_str().filter(|_| content["type"] == "image");
+    let link = content["name"].as_str().or_else(|| content["uri"].as_str());
+    if text.is_none() && image.is_none() && link.is_none() {
+        return;
+    }
+    if !matches!(items.last(), Some(Item::Text { role: previous, .. }) if *previous == role) {
+        items.push(Item::Text { role, text: String::new(), files: Vec::new() });
+    }
+    if let Some(Item::Text { text: body, files, .. }) = items.last_mut() {
+        if let Some(text) = text {
+            body.push_str(text);
+        } else if let Some(source) = image {
+            files.push(MessageFile::image(source, body.len()));
+        } else if let Some(name) = link {
+            files.push(MessageFile::Name(name.to_owned()));
+        }
+    }
+}
+
+pub fn update_tool(items: &mut Vec<Item>, value: &Value) -> bool {
+    let Some(id) = value["toolCallId"].as_str() else { return false };
+    let existing = items.iter_mut().rev()
+        .take_while(|item| !matches!(item, Item::Text { role: Role::User, .. }))
+        .find_map(|item| match item {
+            Item::Tool(tool) if tool.id == id => Some(tool),
+            _ => None,
+        });
+    let tool = match existing {
+        Some(tool) => tool,
+        None => {
+            items.push(Item::Tool(Arc::new(Tool {
+                id: id.into(),
+                ..Default::default()
+            })));
+            let Some(Item::Tool(tool)) = items.last_mut() else { unreachable!() };
+            tool
+        }
+    };
+    let tool = Arc::make_mut(tool);
+    if let Some(title) = value["title"].as_str() {
+        tool.title = title.into();
+    }
+    if let Some(status) = value["status"].as_str() {
+        tool.status = status.into();
+    }
+    if value["content"].is_array() {
+        tool.content = tool_content(&value["content"]);
+    }
+    true
+}
+
 pub fn tool_content(value: &Value) -> Vec<ToolContent> {
     value
         .as_array()
@@ -1556,6 +1649,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
                     args: vec![script.to_string_lossy().into_owned()],
                 },
                 saved: None,
+                import_history: false,
                 config: Default::default(),
                 context: String::new(),
                 turbo: false,
@@ -1655,6 +1749,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
                     args: vec![script.to_string_lossy().into_owned()],
                 },
                 saved: None,
+                import_history: false,
                 config: Default::default(),
                 context: String::new(),
                 turbo: false,
@@ -1740,6 +1835,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
                     args: vec![script.to_str().unwrap().into()],
                 },
                 saved: Some("root".into()),
+                import_history: false,
                 config: Default::default(),
                 context: String::new(),
                 turbo: false,
@@ -1882,6 +1978,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
                         ..crate::model::presets()[3].clone()
                     },
                     saved,
+                    import_history: false,
                     config: Default::default(),
                     context: String::new(),
                     turbo: false,
@@ -1966,6 +2063,7 @@ if (mode !== undefined) {
                         ],
                     },
                     saved: None,
+                    import_history: false,
                     config: Default::default(),
                     context: String::new(),
                     turbo: false,
@@ -2048,6 +2146,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
                 break;
             }
             assert.equal(params.sessionId,'restored');
+            update({sessionUpdate:'user_message_chunk',content:{type:'text',text:'original request'}});
+            update({sessionUpdate:'tool_call',toolCallId:'t',title:'Read'});
+            update({sessionUpdate:'tool_call_update',toolCallId:'t',status:'completed'});
             chunk('historical replay');
             send({id,result:{configOptions:[
                 {id:'fast',name:'Fast',type:'boolean',currentValue:false},
@@ -2207,6 +2308,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
                 ],
             },
             saved: Some(saved.into()),
+            import_history: false,
             config: SessionConfig {
                 model: model.map(str::to_owned),
                 ..Default::default()
@@ -2268,6 +2370,32 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         assert!(matches!(next(), Event::Done(reason) if reason == "end_turn"));
         drop(connection);
         assert!(matches!(next(), Event::Disconnected(None)));
+
+        let imported = connect(
+            Launch { import_history: true, ..launch("restored", None) },
+            sink.clone(),
+            eframe::egui::Context::default(),
+        );
+        let Event::ImportedHistory(items) = next() else { panic!("expected replay") };
+        assert!(matches!(items.as_slice(), [
+            Item::Text { role: Role::User, text: prompt, .. },
+            Item::Tool(tool),
+            Item::Text { role: Role::Agent, text: reply, .. }
+        ] if prompt == "original request" && tool.status == "completed" && reply == "historical replay"));
+        assert!(matches!(next(), Event::Session(session) if session == "restored"));
+        assert!(matches!(next(), Event::Config(_)));
+        assert!(matches!(next(), Event::Commands(_)));
+        drop(imported);
+        assert!(matches!(next(), Event::Disconnected(None)));
+
+        let unavailable = connect(
+            Launch { import_history: true, ..launch("missing", None) },
+            sink.clone(),
+            eframe::egui::Context::default(),
+        );
+        let (_, _, event) = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, Event::Disconnected(Some(_))));
+        drop(unavailable);
 
         let next_prompt = Prompt {
             text: "next turn".into(),

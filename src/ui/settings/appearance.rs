@@ -4,7 +4,8 @@ use super::{
 };
 use crate::{
     locale::{Language, set_language, tr},
-    model::{DEFAULT_ACCENT, Settings, Theme},
+    model::{DEFAULT_ACCENT, Settings, Theme, parse_accent},
+    ui::menu,
 };
 use eframe::egui::{
     self, Align, Align2, Color32, Context, FontFamily, FontId, Frame, Key, Layout, Margin,
@@ -287,7 +288,7 @@ fn reset(ui: &mut Ui, enabled: bool, label: &str) -> bool {
         .clicked()
 }
 
-fn accents(ui: &mut Ui, accent: &mut [u8; 3], hex: &mut String) {
+pub(crate) fn accents(ui: &mut Ui, accent: &mut [u8; 3], hex: &mut String) {
     let presets = [
         (DEFAULT_ACCENT, tr("Терракота", "Terracotta")),
         ([152, 228, 202], tr("Мята", "Mint")),
@@ -340,16 +341,6 @@ fn hex_code([r, g, b]: [u8; 3]) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
 }
 
-fn parse_accent(input: &str) -> Option<[u8; 3]> {
-    let input = input.trim();
-    let digits = input.strip_prefix('#').unwrap_or(input);
-    if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let [_, r, g, b] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
-    Some([r, g, b])
-}
-
 fn custom_color(ui: &mut Ui, accent: &mut [u8; 3], hex: &mut String) {
     let mut color = Color32::from_rgb(accent[0], accent[1], accent[2]);
     let label = tr("Свой цвет", "Custom color");
@@ -372,6 +363,7 @@ fn custom_color(ui: &mut Ui, accent: &mut [u8; 3], hex: &mut String) {
         *hex = code;
     }
     egui::Popup::menu(&response)
+        .style(menu::style)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .align(egui::RectAlign::LEFT)
         .gap(8.0)
@@ -555,14 +547,15 @@ fn zoom_controls(ui: &mut Ui, percent: &mut i32) {
         {
             *percent -= 10;
         }
-        egui::ComboBox::from_id_salt("zoom")
-            .width(96.0)
-            .selected_text(format!("{percent}%"))
-            .show_ui(ui, |ui| {
-                for value in (80..=150).step_by(10) {
-                    ui.selectable_value(percent, value, format!("{value}%"));
+        let button = egui::Button::new(format!("{percent}%")).min_size(vec2(96.0, CONTROL_HEIGHT));
+        let zoom = menu::picker(ui, button, None);
+        menu::show(&zoom, menu::Placement::Above, 112.0, |menu| {
+            for value in (80..=150).step_by(10) {
+                if menu.add(menu::choice(*percent == value, &format!("{value}%"))).clicked() {
+                    *percent = value;
                 }
-            });
+            }
+        });
         if ui
             .add_enabled_ui(*percent < 150, |ui| {
                 icon(ui, Icon::Add, plus, CONTROL_HEIGHT)

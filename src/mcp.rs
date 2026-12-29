@@ -110,7 +110,7 @@ pub fn load(path: &Path) -> Result<Vec<Server>, String> {
     Ok(config.mcp_servers)
 }
 
-fn validate(servers: &[Server]) -> Result<(), String> {
+pub(crate) fn validate(servers: &[Server]) -> Result<(), String> {
     let mut names = HashSet::new();
     for (index, server) in servers.iter().enumerate() {
         let name = server.name().trim();

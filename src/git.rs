@@ -33,6 +33,27 @@ pub(crate) struct Patch {
     pub truncated: bool,
 }
 
+impl Patch {
+    pub fn review_blocker(&self, group: Group) -> Option<&'static str> {
+        if self.truncated {
+            Some(tr(
+                "Большой diff показан не полностью. Доступен только просмотр.",
+                "This large diff is incomplete and can only be viewed.",
+            ))
+        } else if group == Group::Conflict {
+            Some(tr("Сначала разрешите конфликт в файле.", "Resolve the conflict in the file first."))
+        } else if self.text.is_empty() {
+            Some(tr("Нет строк для сравнения.", "No lines to compare."))
+        } else if self.text.contains("\nBinary files ") {
+            Some(tr("Двоичный файл. Доступен только просмотр.", "Binary file. Preview only."))
+        } else if !self.text.starts_with("diff --git ") || self.text.contains('\u{fffd}') {
+            Some(tr("Этот diff нельзя применить в Aero.", "Aero can’t apply this diff."))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Review {
     Stage,
@@ -40,15 +61,20 @@ pub(crate) enum Review {
     Discard,
 }
 
+pub(crate) fn stale_review() -> &'static str {
+    tr("Файл изменился. Проверьте diff заново.", "File changed. Review the diff again.")
+}
+
 pub(crate) fn review(root: &Path, key: &ChangeKey, shown: &str, action: Review) -> Result<(), String> {
-    let stale = tr("Файл изменился. Проверьте diff заново.", "File changed. Review the diff again.");
+    let stale = stale_review();
     let repo = inspect(root, Some(key))?.ok_or(stale)?;
     let (actual, patch) = repo.preview.ok_or(stale)?;
     let patch = patch?;
-    if actual != *key || patch.truncated || patch.text != shown || shown.contains('\u{fffd}')
-        || !shown.starts_with("diff --git ") || shown.contains("\nBinary files ")
-    {
+    if actual != *key || patch.text != shown {
         return Err(stale.into());
+    }
+    if let Some(reason) = patch.review_blocker(key.group) {
+        return Err(reason.into());
     }
     let mut cmd = command(&repo.root);
     cmd.args(["apply", "--whitespace=nowarn"]);

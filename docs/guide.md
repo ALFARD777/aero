@@ -4,7 +4,7 @@
 
 ## Settings
 
-Press `Ctrl+,` to open Settings. Use `Ctrl+1` for **Appearance**, `Ctrl+2` for **Agents**, `Ctrl+3` for **Skills**, `Ctrl+4` for **MCP**, and `Ctrl+5` for **Updates**. In a narrow window the sections move above the page. `Esc` dismisses an open menu or deletion prompt first, then returns to your chats.
+Press `Ctrl+,` to open Settings. Use `Ctrl+1` for **Appearance**, `Ctrl+2` for **Agents**, `Ctrl+3` for **Skills**, `Ctrl+4` for **MCP**, `Ctrl+5` for **Updates**, and `Ctrl+6` for **Import**. In a narrow window the sections move above the page. `Esc` dismisses an open menu or deletion prompt first, then returns to your chats.
 
 In **Appearance**, choose a theme by its preview. Select a color swatch or open the hex value to pick a custom color or paste `#RRGGBB`. Aero adjusts the displayed accent for contrast without changing the color you entered. The sample reply updates as you change the font, size, and paragraph spacing. Language, title bar, and zoom controls are below the preview. Changes apply immediately.
 
@@ -15,6 +15,17 @@ In **Skills → Add skill**, choose a folder, a `SKILL.md` file, or a public Git
 In **Updates**, clear **Automatically check for and install updates** to stop automatic checks and downloads. By default, Windows x64 release builds check [GitHub Releases](https://github.com/ALFARD777/aero/releases/latest) at startup and every six hours. Updates take effect the next time you open Aero.
 
 Both installed and portable copies verify the portable archive's SHA-256 against GitHub and replace only `aero.exe`, keeping the previous version as `aero.exe.aero-previous`. If an update fails, check **Updates** for details and make sure the folder containing `aero.exe` is writable.
+
+## Importing from Zed
+
+On first launch, choose what to transfer, then select **Import**. **Skip** or `Esc` leaves Zed untouched and opens Aero without importing. You can return to **Settings → Import** at any time. On Windows, Aero looks for data under `%LOCALAPPDATA%\Zed` and settings under `%APPDATA%\Zed`. Select a path to change it. For a custom Zed data directory, choose the folder containing `threads`, `conversations` or `extensions`.
+
+- **Chats and projects.** Aero reads Zed’s native `threads\threads.db`, sidebar drafts and older `conversations\*.zed.json` files. It keeps messages, titles, supported attachments, drafts, reported token counts and available project and archive information. Draft links stay as text rather than reading files from your computer. Missing folders fall back to **No project**. Look under **History** (`Ctrl+G`) for archived chats. Native Zed chats start a new agent session with [local context](#context-and-quota) when continued.
+- **External chats.** If Zed only stores a reference to a supported ACP agent’s chat, Aero requests its messages when you first open it. This requires the original agent to support history and still have access to that conversation. For custom profiles, select **Agent profiles and MCP servers** as well. Sign in to the provider separately if prompted.
+- **Extensions and settings.** Aero copies installed extension folders, including their assets. It cannot run Zed plugins. The preferences option applies compatible theme, text size and default model settings. Select both extensions and preferences to use the light or dark appearance and accent color from a supported extension theme. Editor-specific files such as keymaps, tasks, themes and snippets are stored as copies, not activated.
+- **Skills and connections.** Opt in to import skill bundles (including `%USERPROFILE%\.agents\skills` for the standard installation), custom agent profiles and MCP servers. Only import commands you trust: local servers can start when an agent connects. Configure connections that need environment variables, headers or sign-in manually. Aero does not import the Zed credential store.
+
+The result lists what was added and any items that could not be transferred. Repeating the import skips existing chats and bundles rather than replacing your edits. **Open copies folder** opens the `zed` subfolder of [Aero's data directory](../README.md#local-data). It holds separate copies of the original chat payloads (including full-size attachments), extension packages and editor files. Deleting a chat in Aero does not delete these copies or change Zed. Treat the copies as private.
 
 ## Agent profiles and sign-in
 
@@ -77,9 +88,12 @@ On Windows, **Settings → MCP → Connect Figma** installs the `figma@awesome-c
 ### Workspace and agent activity
 
 - Press `Ctrl+K` to search commands and chats. Use the arrow keys and `Enter` to select a result. `Ctrl+Shift+F` finds messages in the current chat.
+- Right-click a folder, project, chat, or expandable tool title to open its menu, or focus it and press `Shift+F10`. Use `Up` and `Down` to move between available actions, `Enter` to choose one, and `Esc` to return without making a change.
 - Open project files with `Ctrl+Shift+E`. Preview Markdown, code, images or the text of an HTML file without running its scripts. Type `@` in the composer to find and attach a file.
 - Press `` Ctrl+` `` to open a shell in the project folder. Hiding the terminal keeps the session running. End it before starting a shell in another project.
-- Press `Ctrl+Shift+G` to review Git changes. Stage or unstage a file, or confirm **Discard** to undo unstaged edits. If the diff has changed, review it again before applying the action.
+- Press `Ctrl+Shift+G` to review Git changes. Use `Up` and `Down` in the file list to move through expanded groups. In narrow panels, select a file to see its diff and use **Back to files** to return.
+- Right-click a file or press `Shift+F10` to copy its path, stage or unstage it, or confirm **Discard** to undo unstaged edits. If the diff has changed, review it again before applying the action.
+- The preview hides routine Git headers. Use **Show diff header** to reveal them. **Copy full diff** includes the header even when it’s hidden. For a truncated diff, **Copy partial diff** copies only the available fragment.
 - While an agent works, the chat shows its current activity and elapsed time. Token and cost details depend on the provider.
 
 - Relative file links in agent replies resolve from the project folder, or your home directory in a chat without a project. Aero opens local files in the default application and web links in your browser.
@@ -95,12 +109,22 @@ On Windows, **Settings → MCP → Connect Figma** installs the `figma@awesome-c
 
 ### Sending messages and attachments
 
+- When the message box is empty, click the microphone on the start screen or in a chat. The first time, wait for **Start speaking…** while Aero downloads and verifies about 34 MiB of model files from GitHub. Speak in English or Russian. The timer, audio level and live text show what Aero is hearing.
+- Click the checkmark or press `Enter` to put the recognized text in the message box. Edit it, then send as usual. Switching to another app also stops recording and keeps the text. **×**, `Esc` or switching chats cancels dictation. An attachment counts as content, so you can still send a file without typing.
+- Aero uses the default Windows microphone. If it is unavailable, check **Settings → System → Sound → Input** and allow desktop apps to access the microphone in Windows privacy settings. TinyASR runs locally, without saving or uploading audio. Models are cached in `tinyasr` under Aero's data directory. The text stays in your draft until you send it.
 - `Ctrl+O` opens a folder, `Ctrl+N` starts a chat, and `Ctrl+F` searches titles and messages. Select a dot beside the conversation to jump to a sent message, or select the arrow below the last dot to go to the end. Hover over a dot to see a text preview or attachment name. In long chats the dot list scrolls separately.
 - `Enter` sends a message; `Shift+Enter` inserts a new line. Messages submitted while the agent is replying appear above the composer and are sent in order. You can edit, cancel, or send an individual queued message immediately. Editing it leaves the draft alone. If the message reaches the front of the queue, Aero waits for you to save or cancel the edit. **Send now** interrupts the current reply and sends the selected message first; if the connection is still starting, that message goes next. Stop interrupts only the current request. After a connection failure, you can resume the queue manually. The queue is not saved when Aero closes.
 - Aero connects in the background when you first open a chat after startup or switch agents. You can send the first message immediately; Aero delivers it once the session is ready. Select the model name beside the composer to open the model list with the search field focused. Use arrow keys to move, `Enter` to select, and `Esc` to close. The gear icon opens other session settings without requiring you to expand sections. If the connection fails, use **Connect** to retry. Type `/` to see the agent's commands.
 - Aero saves a separate draft with attachments for each chat. After a send failure, you can restore the last message to the composer.
 - Use **+** or drag files or folders into the composer. Inline attachments are inserted at the cursor and can be removed like text. Other files appear separately below the text. Paste images from the clipboard or add them through the file picker or drag and drop. Hover over an attachment in a draft or sent message to see an image preview, the start of a text file, or the contents of a folder. Image thumbnails are saved with sent messages.
-- Aero sends up to 16 KiB of text attachment content per message. Files outside that budget are sent as links. Right-click a draft attachment to send only a link or select a line range from a supported text file. Selected lines take priority over automatically included text. Sending images and binary files depends on the agent's capabilities. Folders are sent as local directory links, not archives; the agent needs access to the directory to read the files.
+- Aero sends up to 16 KiB of text attachment content per message. Files outside that budget are sent as links. Right-click a draft attachment or place the caret next to it and press `Shift+F10` to send only a link or select a line range from a supported text file. Use `Tab` to move between the line numbers. Selected lines take priority over automatically included text. Sending images and binary files depends on the agent's capabilities. Folders are sent as local directory links, not archives; the agent needs access to the directory to read the files.
+
+### Organizing projects
+
+- In **Chats**, select the folder-plus button next to Search, or choose **New folder for projects** in `Ctrl+K`. Name the folder, pick an icon and a color, and check the projects to include. A project belongs to one folder at a time. Standalone chats stay separate.
+- Drag a project by its name onto a folder or **No folder**. You can also right-click the project and choose a destination, including **Move to new folder**. These actions don't move files or change the agent's working directory.
+- Click a folder to collapse or expand it. The number beside its name counts open projects. A collapsed folder still shows when a chat needs attention. Use the **…** menu to edit the name, appearance or project list, open a project directly in the folder, or move the folder up or down.
+- **Close project** keeps the project's chats and folder assignment for when you reopen it. **Delete folder** returns projects to the main list without deleting any projects, files or chats.
 
 ### Organizing chats
 
@@ -108,13 +132,13 @@ On Windows, **Settings → MCP → Connect Figma** installs the `figma@awesome-c
 
 - The first chat in a new project uses the most recently used agent. A new chat in the same project keeps the previous chat's model if the agent still supports it. This also applies when starting a new chat with a summary.
 - Aero removes a new empty chat when you switch away from it. Creating a new chat also removes previous empty chats in that project. Chats with drafts, attachments, or conversation history are kept.
-- To archive a chat, hover over it and select the archive icon, choose **Archive chat** from the context menu, or press `Shift+Backspace` while the row is focused. Archiving hides the chat but keeps its conversation, session, and draft. You cannot archive a chat while its agent is working. To undo an archive, choose **Restore chat** in the notification.
-- Press `Ctrl+B` to switch between the full sidebar and a narrow toolbar. Select **History** or press `Ctrl+G` to see chats from all open projects and standalone chats in one list, newest first, grouped by date. Choose **Archive** to see only archived chats. Select an archived chat to restore and open it.
-- The sidebar search (`Ctrl+F`) matches chat titles, project names, messages, and attachment names in the current tab. Switch to **History → All chats** to search active and archived chats together.
+- To archive a chat, hover over it and select the archive icon, choose **Archive chat** from the context menu, or press `Shift+Backspace` while the row is focused. Archiving hides the chat but keeps its conversation, session, and draft. If the agent is still connecting in the background, archiving cancels that connection. Aero reconnects when you restore the chat. You cannot archive a chat while a message is waiting to be sent or the agent is working. To undo an archive, choose **Restore chat** in the notification.
+- Press `Ctrl+B` to switch between the fixed-width sidebar and a narrow toolbar. Select **History** or press `Ctrl+G` to see chats from all open projects and standalone chats in one list, newest first, grouped by date. Choose **Archive** to see only archived chats. Select an archived chat to restore and open it.
+- The sidebar search (`Ctrl+F`) matches chat titles, project and folder names, messages, and attachment names, even inside collapsed folders. In large histories, results appear as Aero searches. Switch to **History → All chats** to search active and archived chats together.
 - Select the chat title to rename or archive the chat or copy its context. Groups of three or more consecutive completed tool calls collapse into a single row. Expand it to inspect individual actions.
 - An expanded project with no active chats shows **No active chats**. The **No project** group is hidden from the normal list when it has no active chats. Archived chats are still available in history.
 - Aero shows a temporary title from the first message, then asks a lightweight model from the same agent for a short title. It sends the start of the first message, or the first attachment's name if there is no text, in a separate session. It does not send attachment contents. If a lightweight model is unavailable or title generation fails, the temporary title stays. Use the chat's context menu to rename or delete it.
-- When you reopen a folder, Aero restores its last selected chat. Use the folder's context menu to close the project without deleting its chats.
+- When you reopen a project, Aero restores its last selected chat.
 
 ### Context and quota
 
@@ -124,4 +148,4 @@ On Windows, **Settings → MCP → Connect Figma** installs the `figma@awesome-c
 - To copy the full transcript, including attachment names and any summary from a previous chat, right-click the chat in the sidebar or history and select **Copy context**. Attachment contents and internal events are not copied.
 - The quota indicator next to **Context** shows what remains on the selected provider account. Select it to see available limits, refresh them, or visit the provider's page. Aero checks Codex and GitHub Copilot through their CLIs. For Claude Code, it sends `/usage` in a separate ACP session if the adapter supports it. For Copilot, the indicator shows remaining AI credits, premium requests, or the free-plan chat allowance. Unlimited completions or chat do not replace the displayed quota. The link opens [GitHub Copilot settings](https://github.com/settings/copilot/features). `Quota: —` means quota data is unavailable; Aero does not substitute context-window tokens.
 - The **Context** menu shows context-window usage (`usage_update`) separately from token consumption. The token total includes only turns where the agent supplies `usage.totalTokens`, an optional ACP extension. Aero also tracks text sent since the counter became available, excluding images, links, and internal agent requests.
-- On Windows, chat history is stored in `%LOCALAPPDATA%\Aero\data\workspace.json`. Set `AERO_DATA_DIR` to use another directory.
+- Aero saves chat history and drafts in the background and finishes any pending saves before closing. On Windows, it stores them in `%LOCALAPPDATA%\Aero\data\workspace.json`. Set `AERO_DATA_DIR` to use another directory.

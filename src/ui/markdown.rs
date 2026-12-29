@@ -122,7 +122,7 @@ fn local_link_path(link: &str, cwd: &Path) -> Option<Result<PathBuf, String>> {
     }))
 }
 
-fn open_project_path(path: &Path) -> io::Result<()> {
+pub(super) fn open_project_path(path: &Path) -> io::Result<()> {
     let path = dunce::canonicalize(path)?;
     let metadata = path.metadata()?;
     if !metadata.is_file() && !metadata.is_dir() {

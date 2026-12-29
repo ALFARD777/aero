@@ -1,14 +1,17 @@
-use super::{Aero, Command};
+use super::{
+    Aero, Command,
+    menu::{self, Placement},
+};
 use crate::locale::tr;
 use lucide_icons::Icon as Lucide;
-use std::{cell::Cell, sync::Arc};
+use std::{cell::Cell, collections::HashMap, sync::Arc};
 
 use eframe::egui::{
     self, Align, Color32, Context, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, Response,
     RichText, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 
-use crate::model::{Chat, DEFAULT_ACCENT, Item, Project, Role, Settings, Theme};
+use crate::model::{Chat, DEFAULT_ACCENT, FolderIcon, Item, Project, Role, Settings, Theme};
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -310,9 +313,16 @@ pub enum Icon {
     Maximize,
     Restore,
     Pin,
+    Unpin,
+    Trash,
     Connect,
     Attach,
     AttachmentMenu,
+    File,
+    Link,
+    Lines,
+    ExternalLink,
+    Compact,
     Aero,
     Add,
     Open,
@@ -326,8 +336,12 @@ pub enum Icon {
     Skills,
     Reset,
     Folder,
+    NewFolder,
+    FolderMark(FolderIcon, Color32),
+    More,
     Archive,
     History,
+    Up,
     Down,
     Right,
     Sidebar,
@@ -336,6 +350,7 @@ pub enum Icon {
     Close,
     Edit,
     Send,
+    Mic,
     Stop,
     Flame,
     Copy,
@@ -366,7 +381,8 @@ fn icon_button(
         }
         None => WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label),
     });
-    let lit = (response.hovered() || response.has_focus()) && ui.is_enabled();
+    let open = matches!(kind, Icon::AttachmentMenu | Icon::Open | Icon::Settings | Icon::More) && popup_open(&response);
+    let lit = (response.hovered() || response.has_focus() || open) && ui.is_enabled();
     let t = ui.ctx().animate_bool_responsive(response.id, lit);
     let selected = selected == Some(true);
     if selected || t > 0.0 {
@@ -391,7 +407,7 @@ fn icon_button(
     let size = size.min(18.0);
     match kind {
         Icon::AttachmentMenu => {
-            let angle = morph_progress(ui, &response, popup_open(&response))
+            let angle = morph_progress(ui, &response, open)
                 * std::f32::consts::FRAC_PI_4;
             paint_lucide(ui.painter(), Lucide::Plus, center, size, color, angle);
         }
@@ -479,6 +495,8 @@ pub fn paint_glyph(painter: &egui::Painter, kind: Icon, center: Pos2, size: f32,
         Icon::Maximize => Lucide::Square,
         Icon::Restore => Lucide::PanelsTopLeft,
         Icon::Pin => Lucide::Pin,
+        Icon::Unpin => Lucide::PinOff,
+        Icon::Trash => Lucide::Trash2,
         Icon::Aero => {
             painter.add(Shape::convex_polygon(
                 vec![p(-7.7, 5.2), p(-0.7, -6.5), p(3.2, -6.5), p(-3.6, 5.2)],
@@ -494,6 +512,11 @@ pub fn paint_glyph(painter: &egui::Painter, kind: Icon, center: Pos2, size: f32,
         }
         Icon::Connect => Lucide::Plug,
         Icon::Attach => Lucide::Paperclip,
+        Icon::File => Lucide::FileText,
+        Icon::Link => Lucide::Link2,
+        Icon::Lines => Lucide::ListOrdered,
+        Icon::ExternalLink => Lucide::ExternalLink,
+        Icon::Compact => Lucide::Shrink,
         Icon::Add | Icon::AttachmentMenu => Lucide::Plus,
         Icon::Open => Lucide::FolderOpen,
         Icon::Search => Lucide::Search,
@@ -506,8 +529,26 @@ pub fn paint_glyph(painter: &egui::Painter, kind: Icon, center: Pos2, size: f32,
         Icon::Skills => Lucide::BookOpen,
         Icon::Reset => Lucide::RotateCcw,
         Icon::Folder => Lucide::Folder,
+        Icon::NewFolder => Lucide::FolderPlus,
+        Icon::FolderMark(mark, ink) => {
+            let icon = match mark {
+                FolderIcon::Folder => Lucide::Folder,
+                FolderIcon::Briefcase => Lucide::Briefcase,
+                FolderIcon::Code => Lucide::CodeXml,
+                FolderIcon::Rocket => Lucide::Rocket,
+                FolderIcon::Flask => Lucide::FlaskConical,
+                FolderIcon::Book => Lucide::BookOpen,
+                FolderIcon::Gamepad => Lucide::Gamepad2,
+                FolderIcon::House => Lucide::House,
+                FolderIcon::Star => Lucide::Star,
+                FolderIcon::Heart => Lucide::Heart,
+            };
+            return paint_lucide(painter, icon, center, size, ink, 0.0);
+        }
+        Icon::More => Lucide::Ellipsis,
         Icon::Archive => Lucide::Archive,
         Icon::History => Lucide::History,
+        Icon::Up => Lucide::ChevronUp,
         Icon::Down => Lucide::ChevronDown,
         Icon::Right => Lucide::ChevronRight,
         Icon::Sidebar => Lucide::PanelLeft,
@@ -516,6 +557,7 @@ pub fn paint_glyph(painter: &egui::Painter, kind: Icon, center: Pos2, size: f32,
         Icon::Close => Lucide::X,
         Icon::Edit => Lucide::Pencil,
         Icon::Send => Lucide::ArrowUp,
+        Icon::Mic => Lucide::Mic,
         Icon::Stop => Lucide::Square,
         Icon::Flame => Lucide::Flame,
         Icon::Copy => Lucide::Copy,
@@ -573,7 +615,7 @@ fn row(
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    let lit = response.hovered() || response.has_focus();
+    let lit = response.hovered() || response.has_focus() || popup_open(&response);
     let t = ui.ctx().animate_bool_responsive(response.id, lit);
     if selected {
         ui.painter().rect_filled(rect, 8, active());
@@ -600,12 +642,15 @@ fn row(
         );
         text_left = rect.left() + inset + 30.0;
     }
-    let color = if selected || indicators.unread || detail.is_some() {
+    let folder = matches!(kind, Some(Icon::FolderMark(..)));
+    let color = if folder || selected || indicators.unread || detail.is_some() {
         text_color()
     } else {
         quiet_color().lerp_to_gamma(text_color(), t)
     };
-    let family = if selected || indicators.unread {
+    let family = if folder {
+        FontFamily::Name("semibold".into())
+    } else if selected || indicators.unread {
         FontFamily::Name("medium".into())
     } else {
         FontFamily::Proportional
@@ -652,16 +697,27 @@ struct RowIndicators {
 }
 
 impl RowIndicators {
+    fn for_chat(chat: &Chat, runtime: Option<&super::Runtime>) -> Self {
+        let activity = runtime.and_then(|runtime| {
+            if runtime.needs_input() { Some(RowStatus::Waiting) }
+            else if runtime.running || runtime.subagents.working() { Some(RowStatus::Working) }
+            else if runtime.error.is_some() { Some(RowStatus::Error) }
+            else { None }
+        });
+        Self { activity, unread: chat.unread }
+    }
+
     fn status(&self) -> Option<RowStatus> {
         self.activity.or(self.unread.then_some(RowStatus::Unread))
     }
 }
 
-#[derive(Clone, Copy)]
+// A collapsed folder shows the most urgent status among its chats.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum RowStatus {
-    Working,
     Waiting,
     Error,
+    Working,
     Unread,
 }
 
@@ -735,13 +791,54 @@ pub fn wide_button(ui: &mut Ui, kind: Icon, label: &str, hint: &str) -> Response
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn chat_matches(chat: &Chat, query: &str) -> bool {
-    chat.display_title().to_lowercase().contains(query)
-        || chat.items.iter().any(|item| {
-            matches!(item, Item::Text { role: Role::User | Role::Agent, text, files }
-                if text.to_lowercase().contains(query)
-                    || files.iter().any(|file| file.name().to_lowercase().contains(query)))
-        })
+type ChatGroup<'a> = (&'a Project, String, Vec<&'a Chat>);
+
+struct DraggedProject(Uuid);
+
+#[derive(Default)]
+pub(super) struct HistoryMatch {
+    index: usize,
+    result: Option<(usize, bool)>,
+}
+
+impl HistoryMatch {
+    // Searchable messages are append-only. Keep the first hit or the last
+    // message, which can still grow as more chunks arrive.
+    fn matches(&mut self, chat: &Chat, query: &str, remaining: &mut usize) -> Option<bool> {
+        if chat.display_title().to_lowercase().contains(query) {
+            return Some(true);
+        }
+        while let Some(item) = chat.items.get(self.index) {
+            if let Item::Text {
+                role: Role::User | Role::Agent,
+                text,
+                files,
+            } = item
+            {
+                let hit = match self.result {
+                    Some((len, hit)) if len == text.len() => hit,
+                    _ => {
+                        if *remaining == 0 {
+                            return None;
+                        }
+                        *remaining = remaining.saturating_sub(text.len());
+                        let hit = text.to_lowercase().contains(query)
+                            || files
+                                .iter()
+                                .any(|file| file.name().to_lowercase().contains(query));
+                        self.result = Some((text.len(), hit));
+                        hit
+                    }
+                };
+                if hit || self.index + 1 == chat.items.len() {
+                    return Some(hit);
+                }
+            }
+            self.index += 1;
+            self.result = None;
+        }
+        Some(false)
+    }
 }
 
 fn history_date(day: Option<time::Date>, today: time::Date) -> String {
@@ -759,8 +856,8 @@ fn history_date(day: Option<time::Date>, today: time::Date) -> String {
 impl Aero {
     pub(super) fn layout(&mut self, ctx: &Context) {
         let expanded = egui::SidePanel::left("projects")
-                .default_width(268.0)
-                .width_range(192.0..=350.0)
+                .exact_width(288.0)
+                .resizable(false)
                 .show_separator_line(false)
                 .frame(Frame::new().fill(side_color()).inner_margin(Margin::same(12)));
         let compact = egui::SidePanel::left("compact-navigation")
@@ -892,27 +989,30 @@ impl Aero {
             Layout::right_to_left(Align::Center),
             |ui| {
                 let folder = icon(ui, Icon::Open, tr("Открыть проект (Ctrl+O)", "Open project (Ctrl+O)"), CONTROL_HEIGHT);
-                egui::Popup::menu(&folder).show(|ui| {
-                    ui.set_width(240.0);
-                    if ui.button(tr("Открыть проект…", "Open project…")).clicked() {
+                menu::show(&folder, Placement::Below, 292.0, |menu| {
+                    let open = menu::action(Icon::Open, tr("Открыть проект…", "Open project…"))
+                        .shortcut(tr("Ctrl+O", "Ctrl+O"));
+                    if menu.add(open).clicked() {
                         command = Some(Command::Open);
-                        ui.close();
                     }
-                    ui.separator();
-                    ui.label(semibold(tr("Недавние проекты", "Recent projects")).color(quiet_color()));
+                    if menu.add(menu::action(Icon::NewFolder, tr("Новая папка…", "New folder…"))).clicked() {
+                        command = Some(Command::NewFolder(None));
+                    }
+                    menu.separator();
+                    menu.heading(tr("Недавние проекты", "Recent projects"));
                     if self.state.closed_projects.is_empty() {
-                        ui.weak(tr("Нет закрытых проектов", "No closed projects"));
-                    } else {
-                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                            for project in &self.state.closed_projects {
-                                if ui.add(egui::Button::new(project.name()).truncate())
-                                    .on_hover_text(project.path.display().to_string()).clicked()
-                                {
-                                    command = Some(Command::OpenProject(project.path.clone()));
-                                    ui.close();
-                                }
-                            }
+                        menu.inset(|ui| {
+                            ui.label(RichText::new(tr("Нет закрытых проектов", "No closed projects"))
+                                .size(13.0).color(quiet_color()));
                         });
+                    } else {
+                        for project in &self.state.closed_projects {
+                            if menu.add(menu::action(Icon::Folder, &self.state.group_label(project)))
+                                .on_hover_text(project.path.display().to_string()).clicked()
+                            {
+                                command = Some(Command::OpenProject(project.path.clone()));
+                            }
+                        }
                     }
                 });
                 if wide_button(ui, Icon::Add, tr("Новый чат", "New chat"), "Ctrl+N")
@@ -955,8 +1055,22 @@ impl Aero {
                 }
             }
         });
-        let search_changed = self.sidebar_search(ui);
         let history = self.history_open;
+        let search_changed = if history {
+            self.sidebar_search(ui)
+        } else {
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - CONTROL_HEIGHT - ui.spacing().item_spacing.x).max(1.0);
+                let changed = ui.allocate_ui_with_layout(
+                    vec2(width, CONTROL_HEIGHT), Layout::top_down(Align::Min),
+                    |ui| self.sidebar_search(ui),
+                ).inner;
+                if icon(ui, Icon::NewFolder, tr("Новая папка для проектов", "New folder for projects"), CONTROL_HEIGHT).clicked() {
+                    command = Some(Command::NewFolder(None));
+                }
+                changed
+            }).inner
+        };
         if history {
             ui.horizontal(|ui| {
                 for (archived, label) in [(false, tr("Все чаты", "All chats")), (true, tr("Архив", "Archive"))] {
@@ -978,13 +1092,31 @@ impl Aero {
         let search = self.search.trim().to_lowercase();
         let filtering = !search.is_empty();
         let archive_only = history && self.archive_only;
+        let show_folders = !history && !filtering && !self.state.folders.is_empty();
+        let reveal = self.reveal_folder.take();
+        // Spread new searches over frames, finishing each message for Unicode case conversion.
+        let mut remaining = 256 * 1024;
+        let mut searching = false;
+        let mut chat_matches = |chat: &Chat| {
+            let hit = self
+                .desktop
+                .history_matches
+                .entry(chat.id)
+                .or_default()
+                .matches(chat, &search, &mut remaining);
+            searching |= hit.is_none();
+            hit == Some(true)
+        };
         let groups: Vec<_> = self.state.chat_groups().filter_map(|project| {
-            let name = self.state.group_name(project);
+            let name = if history || filtering {
+                self.state.group_label(project)
+            } else {
+                self.state.group_name(project)
+            };
             let project_matches = !filtering || name.to_lowercase().contains(&search);
             let chats: Vec<_> = project.chats.iter().filter(|chat| {
                 (if archive_only { chat.archived } else { history || !chat.archived })
-                    && (project_matches || *self.desktop.history_matches.entry(chat.id)
-                        .or_insert_with(|| chat_matches(chat, &search)))
+                    && (project_matches || chat_matches(chat))
             }).collect();
             let show_empty = !history && !filtering && !self.state.is_standalone(project.id);
             (!chats.is_empty() || show_empty).then_some((project, name, chats))
@@ -995,11 +1127,16 @@ impl Aero {
         if search_changed {
             list = list.vertical_scroll_offset(0.0);
         }
+        if searching {
+            ui.ctx().request_repaint();
+        }
         let mut search_history = false;
         list.show(ui, |ui| {
             ui.set_min_height(height);
             ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
-            if groups.is_empty() {
+            if groups.is_empty() && searching {
+                ui.spinner();
+            } else if groups.is_empty() && !show_folders {
                 let (title, detail) = if filtering {
                     (tr("Ничего не найдено", "No matches"),
                      tr("Попробуйте другой запрос.", "Try a different search."))
@@ -1045,29 +1182,13 @@ impl Aero {
                     } else {
                         name.to_owned()
                     };
-                    self.chat_row(ui, project, chat, Some(&detail), &mut command);
+                    self.chat_row(ui, project, chat, Some(&detail), 0.0, &mut command);
                 }
+            } else if show_folders {
+                self.project_tree(ui, groups, reveal, &mut command);
             } else {
-                for (project, name, mut chats) in groups {
-                    ui.push_id(project.id, |ui| {
-                        if filtering {
-                            sidebar_heading(ui, &name);
-                        } else {
-                            self.project_heading(ui, project, &name, &mut command);
-                        }
-                        if !project.collapsed || filtering {
-                            if chats.is_empty() {
-                                Frame::new().inner_margin(Margin::symmetric(18, 2)).show(ui, |ui| {
-                                    ui.weak(tr("Нет активных чатов", "No active chats"));
-                                });
-                            }
-                            chats.sort_by_key(|chat| (!chat.pinned, std::cmp::Reverse(chat.updated)));
-                            for chat in chats {
-                                self.chat_row(ui, project.id, chat, None, &mut command);
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
+                for group in groups {
+                    self.project_group(ui, group, filtering, &mut command);
                 }
             }
         });
@@ -1108,6 +1229,165 @@ impl Aero {
         }
     }
 
+    fn project_tree(
+        &self,
+        ui: &mut Ui,
+        groups: Vec<ChatGroup<'_>>,
+        reveal: Option<Uuid>,
+        command: &mut Option<Command>,
+    ) {
+        let mut sections = HashMap::new();
+        for group in groups {
+            let id = group.0.id;
+            if self.state.is_standalone(id) {
+                self.project_group(ui, group, false, command);
+            } else {
+                let parent = self.state.folder_for(id).map(|folder| folder.id);
+                sections.entry(parent).or_insert_with(Vec::new).push(group);
+            }
+        }
+        for (index, folder) in self.state.folders.iter().enumerate() {
+            let projects = sections.remove(&Some(folder.id)).unwrap_or_default();
+            let section = ui.push_id(folder.id, |ui| {
+                let header = self.folder_heading(ui, index, &projects, command);
+                if reveal == Some(folder.id) {
+                    header.scroll_to_me(None);
+                }
+                if !folder.collapsed {
+                    let body = Frame::new().inner_margin(Margin { left: 20, ..Margin::ZERO }).show(ui, |ui| {
+                        if projects.is_empty() {
+                            let (label, hint, action) = if self.state.projects.is_empty() {
+                                (
+                                    tr("Открыть проект…", "Open project…"),
+                                    tr("Выберите папку проекта на диске", "Choose a project directory on disk"),
+                                    Command::OpenInFolder(folder.id),
+                                )
+                            } else {
+                                (
+                                    tr("Добавить проекты…", "Add projects…"),
+                                    tr("Или перетащите сюда проект из списка", "Or drag a project here from the list"),
+                                    Command::EditFolder(folder.id),
+                                )
+                            };
+                            if navigation_row(ui, label, Some(Icon::Add), false, ui.available_width())
+                                .on_hover_text(hint).clicked()
+                            {
+                                *command = Some(action);
+                            }
+                        }
+                        for group in projects {
+                            self.project_group(ui, group, false, command);
+                        }
+                    });
+                    let rect = body.response.rect;
+                    ui.painter().vline(rect.left() + 15.0, rect.y_range(), (1.0, line_color()));
+                }
+            });
+            self.folder_drop_target(ui, &section.response, Some(folder.id), command);
+            ui.add_space(6.0);
+        }
+        let loose = sections.remove(&None).unwrap_or_default();
+        let dragging = egui::DragAndDrop::has_payload_of_type::<DraggedProject>(ui.ctx());
+        if !loose.is_empty() || dragging {
+            let section = ui.scope(|ui| {
+                ui.set_min_width(ui.available_width());
+                sidebar_heading(ui, tr("Без папки", "No folder"));
+                for group in loose {
+                    self.project_group(ui, group, false, command);
+                }
+            });
+            self.folder_drop_target(ui, &section.response, None, command);
+        }
+        if dragging && let Some(pos) = ui.ctx().pointer_hover_pos().filter(|p| ui.clip_rect().contains(*p)) {
+            let edge = (ui.clip_rect().top() + 24.0 - pos.y).max(0.0)
+                - (pos.y + 24.0 - ui.clip_rect().bottom()).max(0.0);
+            if edge != 0.0 {
+                let delta = edge * 18.0 * ui.input(|i| i.stable_dt.min(0.05));
+                ui.scroll_with_delta_animation(vec2(0.0, delta), egui::style::ScrollAnimation::none());
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    fn folder_heading(
+        &self,
+        ui: &mut Ui,
+        index: usize,
+        projects: &[ChatGroup<'_>],
+        command: &mut Option<Command>,
+    ) -> Response {
+        let folder = &self.state.folders[index];
+        let mut indicators = RowIndicators::default();
+        if folder.collapsed {
+            indicators.activity = projects.iter().flat_map(|(_, _, chats)| chats)
+                .filter_map(|chat| RowIndicators::for_chat(chat, self.runtime.get(&chat.id)).status())
+                .min();
+        }
+        ui.horizontal(|ui| {
+            let count = ui.painter().layout_no_wrap(
+                projects.len().to_string(), FontId::proportional(12.0), quiet_color(),
+            );
+            let width = ui.available_width() - SIDEBAR_ICON_SIZE - count.size().x
+                - 2.0 * ui.spacing().item_spacing.x;
+            let selected = folder.collapsed && self.state.active_project
+                .is_some_and(|id| folder.projects.contains(&id));
+            let row = row(
+                ui, (&folder.name, None), Some(folder.marker(self.state.settings.theme)),
+                selected, 20.0, width.max(1.0), indicators,
+            );
+            let chevron = if folder.collapsed { Icon::Right } else { Icon::Down };
+            glyph(ui, chevron, pos2(row.rect.left() + 15.0, row.rect.center().y), 16.0, quiet_color());
+            if row.clicked() {
+                *command = Some(Command::ToggleFolder(folder.id));
+            }
+            ui.add(egui::Label::new(count).selectable(false))
+                .on_hover_text(tr("Количество открытых проектов", "Number of open projects"));
+            let more = icon(ui, Icon::More, tr("Меню папки", "Folder menu"), SIDEBAR_ICON_SIZE);
+            self.folder_menu(&row, &more, index, command);
+        }).response
+    }
+
+    fn folder_drop_target(&self, ui: &Ui, section: &Response, target: Option<Uuid>, command: &mut Option<Command>) {
+        if let Some(project) = section.dnd_hover_payload::<DraggedProject>()
+            && self.state.folder_for(project.0).map(|folder| folder.id) != target
+        {
+            ui.painter().rect_stroke(section.rect, 8, (1.5, mint()), egui::StrokeKind::Inside);
+            if let Some(project) = section.dnd_release_payload::<DraggedProject>() {
+                *command = Some(Command::MoveProject(project.0, target));
+            }
+        }
+    }
+
+    fn project_group(
+        &self,
+        ui: &mut Ui,
+        (project, name, mut chats): ChatGroup<'_>,
+        filtering: bool,
+        command: &mut Option<Command>,
+    ) {
+        ui.push_id(project.id, |ui| {
+            if filtering {
+                sidebar_heading(ui, &name);
+            } else {
+                self.project_heading(ui, project, &name, command);
+            }
+            if !project.collapsed || filtering {
+                let nested = !filtering && self.state.folder_for(project.id).is_some();
+                let inset = if nested { 28.0 } else { 14.0 };
+                if chats.is_empty() {
+                    Frame::new().inner_margin(Margin::symmetric(if nested { 38 } else { 18 }, 2)).show(ui, |ui| {
+                        ui.weak(tr("Нет активных чатов", "No active chats"));
+                    });
+                }
+                chats.sort_by_key(|chat| (!chat.pinned, std::cmp::Reverse(chat.updated)));
+                for chat in chats {
+                    self.chat_row(ui, project.id, chat, None, inset, command);
+                }
+            }
+        });
+        ui.add_space(6.0);
+    }
+
     fn project_heading(&self, ui: &mut Ui, project: &Project, name: &str, command: &mut Option<Command>) {
         ui.horizontal(|ui| {
             let width = (ui.available_width() - SIDEBAR_ICON_SIZE - ui.spacing().item_spacing.x).max(1.0);
@@ -1118,20 +1398,35 @@ impl Aero {
                 *command = Some(Command::Toggle(project.id));
             }
             if !self.state.is_standalone(project.id) {
-                row.context_menu(|ui| {
+                if !self.state.folders.is_empty() {
+                    let drag = row.interact(Sense::drag());
+                    if drag.drag_started_by(egui::PointerButton::Primary) {
+                        drag.dnd_set_drag_payload(DraggedProject(project.id));
+                    }
+                    if drag.dragged() && egui::DragAndDrop::has_payload_of_type::<DraggedProject>(ui.ctx()) {
+                        egui::Tooltip::for_widget(&drag).at_pointer().gap(12.0).show(|ui| {
+                            ui.add(egui::Label::new(semibold(name)).truncate());
+                        });
+                    }
+                }
+                menu::show(&row, Placement::Context, 268.0, |menu| {
+                    menu.heading(name);
                     let can_close = !project.chats.iter().any(|chat| {
-                        self.runtime.get(&chat.id).is_some_and(super::Runtime::blocks_archive)
+                        self.runtime.get(&chat.id).is_some_and(|runtime| {
+                            runtime.connecting || runtime.blocks_archive()
+                        })
                     });
-                    if ui.add_enabled(can_close, egui::Button::new(tr("Закрыть проект", "Close project")))
+                    if menu.add_enabled(can_close, menu::action(Icon::Close, tr("Закрыть проект", "Close project")))
                         .on_disabled_hover_text(tr("Дождитесь завершения работы агентов.", "Wait for the agents to finish."))
                         .clicked()
                     {
                         *command = Some(Command::CloseProject(project.id));
-                        ui.close();
                     }
-                    if ui.button(tr("Убрать проект…", "Remove project…")).clicked() {
+                    menu.separator();
+                    self.project_destinations(menu, project.id, command);
+                    menu.separator();
+                    if menu.add(menu::action(Icon::Trash, tr("Убрать проект…", "Remove project…"))).clicked() {
                         *command = Some(Command::RemoveProject(project.id, name.to_owned()));
-                        ui.close();
                     }
                 });
             }
@@ -1141,20 +1436,23 @@ impl Aero {
         });
     }
 
-    fn chat_row(&self, ui: &mut Ui, project: Uuid, chat: &Chat, detail: Option<&str>, command: &mut Option<Command>) {
+    fn chat_row(&self, ui: &mut Ui, project: Uuid, chat: &Chat, detail: Option<&str>, inset: f32, command: &mut Option<Command>) {
+        let height = if detail.is_some() {
+            HISTORY_ROW_HEIGHT
+        } else {
+            CONTROL_HEIGHT
+        };
+        let slot = Rect::from_min_size(ui.next_widget_position(), vec2(ui.available_width(), height));
+        if !ui.clip_rect().expand(height).intersects(slot) && !egui::Popup::is_any_open(ui.ctx()) {
+            ui.advance_cursor_after_rect(slot);
+            return;
+        }
         ui.push_id(chat.id, |ui| {
             let runtime = self.runtime.get(&chat.id);
             let can_archive = !chat.archived && !runtime.is_some_and(super::Runtime::blocks_archive);
-            let activity = runtime.and_then(|runtime| {
-                if runtime.needs_input() { Some(RowStatus::Waiting) }
-                else if runtime.running || runtime.subagents.working() { Some(RowStatus::Working) }
-                else if runtime.error.is_some() { Some(RowStatus::Error) }
-                else { None }
-            });
             let archive = tr("Архивировать чат", "Archive chat");
             let restore = tr("Восстановить чат", "Restore chat");
             let title = chat.display_title();
-            let height = if detail.is_some() { HISTORY_ROW_HEIGHT } else { CONTROL_HEIGHT };
             let response = ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), height),
                 Layout::left_to_right(Align::Center),
@@ -1168,8 +1466,7 @@ impl Aero {
                 let width = rect.width() - if has_action { SIDEBAR_ICON_SIZE + ui.spacing().item_spacing.x } else { 0.0 };
                 let response = row(
                     ui, (title, detail), chat.pinned.then_some(Icon::Pin),
-                    selected, if detail.is_some() { 0.0 } else { 14.0 },
-                    width, RowIndicators { activity, unread: chat.unread },
+                    selected, inset, width, RowIndicators::for_chat(chat, runtime),
                 );
                 let action_focused = ui.memory(|mem| mem.has_focus(ui.next_auto_id()));
                 if chat.archived {
@@ -1195,42 +1492,72 @@ impl Aero {
             }
             if chat.archived {
                 response.clone().on_hover_text(restore);
-            } else if can_archive && response.has_focus() && ui.input_mut(|input| {
+            } else if can_archive && (response.has_focus() || popup_open(&response)) && ui.input_mut(|input| {
                 input.modifiers.matches_exact(egui::Modifiers::SHIFT)
                     && input.consume_key(egui::Modifiers::SHIFT, egui::Key::Backspace)
             }) {
+                egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&response));
                 *command = Some(Command::Archive(project, chat.id));
             }
-            response.context_menu(|ui| {
-                if ui.button(if chat.pinned { tr("Открепить", "Unpin") } else { tr("Закрепить", "Pin") }).clicked() {
-                    *command = Some(Command::Pin(chat.id));
-                    ui.close();
-                }
-                if ui.add_enabled(chat.has_context(), egui::Button::new(tr("Копировать контекст", "Copy context"))).clicked() {
-                    ui.ctx().copy_text(chat.copyable_context());
-                    ui.close();
-                }
-                if chat.archived {
-                    if ui.button(restore).clicked() {
-                        *command = Some(Command::Select(project, chat.id));
-                        ui.close();
-                    }
-                } else if ui.add_enabled(can_archive, egui::Button::new(archive))
-                    .on_disabled_hover_text(tr("Дождитесь завершения работы агента", "Wait for the agent to finish")).clicked()
-                {
-                    *command = Some(Command::Archive(project, chat.id));
-                    ui.close();
-                }
-                if ui.button(tr("Переименовать", "Rename")).clicked() {
-                    *command = Some(Command::Rename(chat.id, title.to_owned()));
-                    ui.close();
-                }
-                if ui.button(tr("Удалить", "Delete")).clicked() {
-                    *command = Some(Command::Remove(chat.id, title.to_owned()));
-                    ui.close();
+            menu::show(&response, Placement::Context, 316.0, |menu| {
+                if let Some(action) = self.chat_actions(menu, project, chat, true) {
+                    *command = Some(action);
                 }
             });
         });
+    }
+
+    pub(super) fn chat_actions(
+        &self,
+        menu: &mut menu::Menu<'_>,
+        project: Uuid,
+        chat: &Chat,
+        sidebar: bool,
+    ) -> Option<Command> {
+        let title = chat.display_title();
+        menu.heading(title);
+        let pin = if chat.pinned {
+            menu::action(Icon::Unpin, tr("Открепить", "Unpin"))
+        } else {
+            menu::action(Icon::Pin, tr("Закрепить", "Pin"))
+        };
+        let mut command = None;
+        if menu.add(pin).clicked() {
+            command = Some(Command::Pin(chat.id));
+        }
+        if menu.add(menu::action(Icon::Edit, tr("Переименовать", "Rename"))).clicked() {
+            command = Some(Command::Rename(chat.id, title.to_owned()));
+        }
+        if menu.add_enabled(chat.has_context(), menu::action(Icon::Copy, tr("Копировать контекст", "Copy context")))
+            .on_disabled_hover_text(tr("В чате пока нет контекста.", "This chat has no context yet."))
+            .clicked()
+        {
+            menu.ui.ctx().copy_text(chat.copyable_context());
+        }
+        if chat.archived {
+            if menu.add(menu::action(Icon::Reset, tr("Восстановить чат", "Restore chat"))).clicked() {
+                command = Some(Command::Select(project, chat.id));
+            }
+        } else {
+            let mut archive = menu::action(Icon::Archive, tr("Архивировать чат", "Archive chat"));
+            if sidebar {
+                archive = archive.shortcut(tr("Shift+Backspace", "Shift+Backspace"));
+            }
+            let can_archive = !self.runtime.get(&chat.id).is_some_and(super::Runtime::blocks_archive);
+            if menu.add_enabled(can_archive, archive)
+                .on_disabled_hover_text(tr("Дождитесь завершения работы агента", "Wait for the agent to finish"))
+                .clicked()
+            {
+                command = Some(Command::Archive(project, chat.id));
+            }
+        }
+        if sidebar {
+            menu.separator();
+            if menu.add(menu::action(Icon::Trash, tr("Удалить", "Delete"))).clicked() {
+                command = Some(Command::Remove(chat.id, title.to_owned()));
+            }
+        }
+        command
     }
 }
 
@@ -1299,7 +1626,7 @@ mod tests {
                     ui.button("Save"),
                     ui.add(text_field(&mut value).hint_text("Name")),
                     wide_button(ui, Icon::Add, "New chat", "Ctrl N"),
-                    send_button(ui, false, true, "Send"),
+                    primary_button(ui, Icon::Send, true, "Send"),
                 ] {
                     assert!(response.interact_rect.height() >= 36.0);
                 }
@@ -1451,6 +1778,228 @@ mod tests {
     }
 
     #[test]
+    fn chat_menu_near_the_window_edge_keeps_disabled_actions_inert() {
+        let ctx = Context::default();
+        let mut app = Aero::with_state(&ctx, State::default(), None, None);
+        let project = Uuid::new_v4();
+        let mut chat = Chat::new(presets()[0].clone());
+        chat.title = "A very long conversation title ".repeat(10);
+        app.runtime.entry(chat.id).or_default().running = true;
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 300.0));
+        let render = |events| {
+            let mut command = None;
+            let output = ctx.run(
+                egui::RawInput { screen_rect: Some(viewport), events, ..Default::default() },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add_space(240.0);
+                        app.chat_row(ui, project, &chat, None, 14.0, &mut command);
+                    });
+                },
+            );
+            (output, command)
+        };
+        let click = |pos, button| {
+            let event = |pressed| egui::Event::PointerButton {
+                pos, button, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            render(vec![egui::Event::PointerMoved(pos), event(true)]);
+            render(vec![event(false)]).1
+        };
+        render(vec![]);
+        let anchor = pos2(334.0, 265.0);
+        assert!(click(anchor, egui::PointerButton::Secondary).is_none());
+        let (open, _) = render(vec![]);
+        let item = |label: &str| {
+            open.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(viewport.contains_rect(rect) && clipped.clip_rect.contains_rect(rect));
+                    Some(rect.center())
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing menu item: {label}"))
+        };
+        let pin = item(tr("Закрепить", "Pin"));
+        let archive = item(tr("Архивировать чат", "Archive chat"));
+        let delete = item(tr("Удалить", "Delete"));
+        assert!(pin.y < archive.y && archive.y < delete.y);
+        assert!(click(archive, egui::PointerButton::Primary).is_none());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let command = click(pos2(anchor.x - 28.0, pin.y), egui::PointerButton::Primary);
+        assert!(matches!(command, Some(Command::Pin(id)) if id == chat.id));
+        assert!(!egui::Popup::is_any_open(&ctx));
+    }
+
+    fn sidebar_frame(ctx: &Context, app: &mut Aero, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(680.0, 480.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.shortcuts(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui(vec2(228.0, 460.0), |ui| app.navigation(ui));
+                });
+                app.dialogs(ctx);
+            },
+        )
+    }
+
+    fn pointer(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn sidebar_click(ctx: &Context, app: &mut Aero, pos: Pos2) -> egui::FullOutput {
+        sidebar_frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+        sidebar_frame(ctx, app, vec![pointer(pos, true)]);
+        sidebar_frame(ctx, app, vec![pointer(pos, false)]);
+        sidebar_frame(ctx, app, Vec::new())
+    }
+
+    fn text_pos(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
+        output.shapes.iter().rev().find_map(|clipped| match &clipped.shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn history_search_resumes_and_rechecks_the_growing_reply() {
+        let mut chat = Chat::new(presets()[0].clone());
+        chat.append(Role::User, "test");
+        chat.append(Role::Thought, "пример");
+        chat.append(Role::Agent, "ПРИ");
+        let mut search = HistoryMatch::default();
+        assert_eq!(search.matches(&chat, "пример", &mut 4), None);
+        assert_eq!(search.matches(&chat, "пример", &mut 6), Some(false));
+        chat.append(Role::Agent, "мер");
+        chat.append(Role::User, "next");
+        assert_eq!(search.matches(&chat, "пример", &mut 12), Some(true));
+    }
+
+    #[test]
+    fn sidebar_search_includes_messages_prepended_by_session_load() {
+        let ctx = Context::default();
+        let mut app = Aero::with_state(&ctx, State::default(), None, None);
+        let mut project = Project::new("Work".into());
+        let mut chat = Chat::new(presets()[0].clone());
+        let id = chat.id;
+        chat.title = "Example".into();
+        chat.import_history = true;
+        chat.append(Role::User, "live");
+        chat.append(Role::Agent, "more");
+        project.chats.push(chat);
+        app.state.projects.push(project);
+        app.search = "find".into();
+        assert!(text_pos(&sidebar_frame(&ctx, &mut app, vec![]), "Example").is_none());
+
+        let generation = Uuid::new_v4();
+        app.runtime.entry(id).or_default().generation = Some(generation);
+        let earlier = Item::Text {
+            role: Role::User,
+            text: "find".into(),
+            files: vec![],
+        };
+        app.send
+            .send((id, generation, crate::acp::Event::ImportedHistory(vec![earlier])))
+            .unwrap();
+        app.events(&ctx);
+        assert!(text_pos(&sidebar_frame(&ctx, &mut app, vec![]), "Example").is_some());
+    }
+
+    #[test]
+    fn folder_editor_groups_multiple_projects_and_deletes_only_the_folder() {
+        let ctx = Context::default();
+        let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+        let chat = Chat::new(presets()[0].clone());
+        let state = serde_json::from_value(serde_json::json!({
+            "projects": [
+                {"id": one, "path": "First", "chats": [&chat]},
+                {"id": two, "path": "Second", "chats": []},
+            ],
+            "active_project": one, "selected": chat.id,
+        })).unwrap();
+        let mut app = Aero::with_state(&ctx, state, None, None);
+        let click = |app: &mut Aero, output: &egui::FullOutput, label: &str| {
+            let pos = text_pos(output, label).unwrap_or_else(|| panic!("missing control: {label}"));
+            sidebar_click(&ctx, app, pos)
+        };
+        let initial = sidebar_frame(&ctx, &mut app, vec![]);
+        click(&mut app, &initial, &char::from(Lucide::FolderPlus).to_string());
+        let editor = sidebar_frame(&ctx, &mut app, vec![egui::Event::Text("  Studio  ".into())]);
+        let editor = click(&mut app, &editor, &char::from(Lucide::Rocket).to_string());
+        let editor = click(&mut app, &editor, "First");
+        let editor = click(&mut app, &editor, "Second");
+        let grouped = click(&mut app, &editor, tr("Создать", "Create"));
+        let folder = app.state.folder_for(one).unwrap();
+        assert_eq!(folder.name, "Studio");
+        assert!(folder.icon == FolderIcon::Rocket && folder.projects.contains(&two));
+        assert!(text_pos(&grouped, "Studio").is_some());
+
+        let menu = click(&mut app, &grouped, &char::from(Lucide::Ellipsis).to_string());
+        let confirm = click(&mut app, &menu, tr("Удалить папку…", "Delete folder…"));
+        assert_eq!(app.state.folders.len(), 1);
+        let restored = click(&mut app, &confirm, tr("Удалить папку", "Delete folder"));
+        assert!(app.state.folders.is_empty());
+        assert!(text_pos(&restored, "First").is_some() && text_pos(&restored, "Second").is_some());
+        assert_eq!(app.state.selected, Some(chat.id));
+        assert_eq!(app.state.projects[0].chats[0].id, chat.id);
+    }
+
+    #[test]
+    fn dragging_projects_and_searching_collapsed_folders() {
+        let ctx = Context::default();
+        let (project, folder) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut chat = Chat::new(presets()[0].clone());
+        chat.title = "Release notes".into();
+        let state = serde_json::from_value(serde_json::json!({
+            "projects": [{"id": project, "path": "Editor", "chats": [&chat]}],
+            "folders": [{"id": folder, "name": "Studio", "color": [125,190,255], "collapsed": true}],
+        })).unwrap();
+        let mut app = Aero::with_state(&ctx, state, None, None);
+        let drag = |app: &mut Aero, target: &str| {
+            let frame = sidebar_frame(&ctx, app, vec![]);
+            let from = text_pos(&frame, "Editor").unwrap();
+            sidebar_frame(&ctx, app, vec![egui::Event::PointerMoved(from), pointer(from, true)]);
+            let dragging = sidebar_frame(&ctx, app, vec![egui::Event::PointerMoved(from + vec2(16.0, 0.0))]);
+            let to = text_pos(&dragging, target).unwrap();
+            sidebar_frame(&ctx, app, vec![egui::Event::PointerMoved(to)]);
+            sidebar_frame(&ctx, app, vec![pointer(to, false)]);
+            sidebar_frame(&ctx, app, vec![])
+        };
+        let moved = drag(&mut app, "Studio");
+        assert_eq!(app.state.folder_for(project).unwrap().id, folder);
+        assert!(text_pos(&moved, "Release notes").is_some());
+        app.runtime.entry(chat.id).or_default().error = Some("Offline".into());
+        let hidden = sidebar_click(&ctx, &mut app, text_pos(&moved, "Studio").unwrap());
+        assert!(text_pos(&hidden, "Release notes").is_none());
+        assert!(text_pos(&hidden, &char::from(Lucide::CircleX).to_string()).is_some());
+        app.search = "studio".into();
+        for history in [false, true] {
+            app.history_open = history;
+            let found = sidebar_frame(&ctx, &mut app, vec![]);
+            assert!(text_pos(&found, "Release notes").is_some());
+            assert!(app.state.folders[0].collapsed);
+        }
+        app.history_open = false;
+        app.clear_sidebar_search();
+        app.apply(Command::Select(project, chat.id));
+        drag(&mut app, tr("Без папки", "No folder"));
+        assert!(app.state.folder_for(project).is_none());
+        assert_eq!(app.state.selected, Some(chat.id));
+    }
+
+    #[test]
     fn folder_menu_reopens_a_closed_project() {
         let ctx = Context::default();
         let mut app = Aero::with_state(&ctx, State::default(), None, None);
@@ -1461,54 +2010,53 @@ mod tests {
         let project = app.state.active_project.unwrap();
         app.apply(Command::CloseProject(project));
 
-        let width = 228.0;
-        let render = |app: &mut Aero, events| {
-            ctx.run(
+        let open_label = tr("Открыть проект…", "Open project…");
+        let initial = sidebar_frame(&ctx, &mut app, Vec::new());
+        assert!(text_pos(&initial, open_label).is_none());
+
+        let menu = sidebar_click(&ctx, &mut app, pos2(8.0 + 228.0 - 16.0, 26.0));
+        let open = text_pos(&menu, open_label).expect("folder button opens the project menu");
+        let recent = text_pos(&menu, "Recent fixture").expect("closed project is in the menu");
+        assert!(open.y < recent.y);
+
+        let closed = sidebar_click(&ctx, &mut app, recent);
+        assert!(text_pos(&closed, open_label).is_none());
+        assert_eq!(app.state.active_project, Some(project));
+        assert!(app.state.closed_projects.is_empty());
+    }
+
+    #[test]
+    fn expanded_sidebar_has_a_fixed_width() {
+        let ctx = Context::default();
+        let mut app = Aero::with_state(&ctx, State::default(), None, None);
+        let edge = pos2(287.0, 240.0);
+        let moved = pos2(323.0, edge.y);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![],
+            vec![egui::Event::PointerMoved(edge)],
+            vec![button(edge, true)],
+            vec![egui::Event::PointerMoved(moved)],
+            vec![button(moved, false)],
+        ] {
+            let output = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(680.0, 480.0))),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        ui.allocate_ui(vec2(width, 460.0), |ui| app.navigation(ui));
-                    });
+                    app.layout(ctx);
+                    assert_eq!(ctx.available_rect().left(), 288.0);
                 },
-            )
-        };
-        let click = |app: &mut Aero, pos| {
-            let pointer = |pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            render(app, vec![egui::Event::PointerMoved(pos)]);
-            render(app, vec![pointer(true)]);
-            render(app, vec![pointer(false)]);
-            render(app, Vec::new())
-        };
-        let text_pos = |output: &egui::FullOutput, label: &str| {
-            output.shapes.iter().find_map(|clipped| match &clipped.shape {
-                Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.pos + text.galley.size() * 0.5)
-                }
-                _ => None,
-            })
-        };
-        let open_label = tr("Открыть проект…", "Open project…");
-        let initial = render(&mut app, Vec::new());
-        assert!(text_pos(&initial, open_label).is_none());
-
-        let menu = click(&mut app, pos2(8.0 + width - 16.0, 26.0));
-        let open = text_pos(&menu, open_label).expect("folder button opens the project menu");
-        let recent = text_pos(&menu, "Recent fixture").expect("closed project is in the menu");
-        assert!(open.y < recent.y);
-
-        let closed = click(&mut app, recent);
-        assert!(text_pos(&closed, open_label).is_none());
-        assert_eq!(app.state.active_project, Some(project));
-        assert!(app.state.closed_projects.is_empty());
+            );
+            assert_ne!(output.platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal);
+        }
     }
 
     #[test]
@@ -1558,7 +2106,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_archives_and_restores_a_chat_from_history() {
+    fn sidebar_archives_a_connecting_chat_and_restores_it_from_history() {
         let ctx = Context::default();
         let project_id = Uuid::new_v4();
         let mut chat = Chat::new(presets()[0].clone());
@@ -1589,50 +2137,15 @@ mod tests {
             ..Default::default()
         };
         let mut app = Aero::with_state(&ctx, state, None, None);
+        app.runtime.entry(chat_id).or_default().connecting = true;
         let left = 8.0;
         let width = 228.0;
-        let render = |app: &mut Aero, events| {
-            ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(680.0, 480.0))),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    app.shortcuts(ctx);
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        ui.allocate_ui(vec2(width, 460.0), |ui| app.navigation(ui));
-                    });
-                },
-            )
-        };
-        let text_pos = |output: &egui::FullOutput, label: &str| {
-            output
-                .shapes
-                .iter()
-                .find_map(|clipped| match &clipped.shape {
-                    Shape::Text(text) if text.galley.text() == label => {
-                        Some(text.pos + text.galley.size() * 0.5)
-                    }
-                    _ => None,
-                })
-        };
+        let render = |app: &mut Aero, events| sidebar_frame(&ctx, app, events);
         let title_pos = |output: &egui::FullOutput| text_pos(output, "Archive target");
         let empty_pos = |output: &egui::FullOutput| {
             text_pos(output, tr("Нет активных чатов", "No active chats"))
         };
-        let click = |app: &mut Aero, pos| {
-            let pointer = |pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            render(app, vec![egui::Event::PointerMoved(pos)]);
-            render(app, vec![pointer(true)]);
-            render(app, vec![pointer(false)]);
-            render(app, Vec::new())
-        };
+        let click = |app: &mut Aero, pos| sidebar_click(&ctx, app, pos);
 
         let initial = render(&mut app, Vec::new());
         let title = title_pos(&initial).expect("chat is in the active list");
@@ -1686,7 +2199,7 @@ mod tests {
     }
 }
 
-pub fn send_button(ui: &mut Ui, running: bool, enabled: bool, label: &str) -> Response {
+pub fn primary_button(ui: &mut Ui, kind: Icon, enabled: bool, label: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(
         Vec2::splat(PRIMARY_HEIGHT),
         if enabled {
@@ -1697,7 +2210,7 @@ pub fn send_button(ui: &mut Ui, running: bool, enabled: bool, label: &str) -> Re
     );
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
     let background = if enabled {
-        let resting = if running { red_color() } else { mint() };
+        let resting = if matches!(kind, Icon::Stop) { red_color() } else { mint() };
         if response.hovered() {
             resting.lerp_to_gamma(text_color(), 0.35)
         } else {
@@ -1717,7 +2230,7 @@ pub fn send_button(ui: &mut Ui, running: bool, enabled: bool, label: &str) -> Re
     }
     glyph(
         ui,
-        if running { Icon::Stop } else { Icon::Send },
+        kind,
         rect.center(),
         17.0,
         if enabled { base_color() } else { quiet_color() },

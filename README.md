@@ -21,6 +21,7 @@
 
 - **Agents.** Built-in profiles for Codex, GitHub Copilot, Claude Code, and Cursor. The first chat in a new project inherits your most recently used agent, model, and session settings. Existing chats keep their own settings. Add any agent that supports ACP v1 over stdio in **Settings → Agents**.
 - **Chats.** Search conversations, archive chats, and keep a separate draft and message queue in each chat. Use the dots beside the conversation to jump to sent messages. Aero can compact long conversations automatically or through **Context → Compact context** without removing messages from the chat history.
+- **Dictation.** Click the microphone in an empty message box to dictate in English or Russian. [TinyASR](https://github.com/dkaraush/tinyasr) runs locally after a one-time model download (about 34 MiB). Review and edit the text before sending.
 - **Attachments.** Use the **+** button, drag files into the composer, paste screenshots, or send only the relevant lines of a text file.
 - **Git.** Review a file's diff, stage or unstage it, or confirm discarding unstaged edits. The panel refreshes automatically and requires Git in `PATH`.
 - **Workspace.** Preview code, Markdown, HTML text and images beside the chat. Type `@` to attach a project file or open the integrated terminal to run commands yourself.
@@ -31,11 +32,13 @@
 ## Quick start on Windows
 
 1. Download `Aero-*-windows-x64-setup.exe` from the [latest release](https://github.com/ALFARD777/aero/releases/latest) for Windows 10 or 11 x64. The installer adds Aero to the Start menu and does not require administrator rights. To run without installing, extract `Aero-*-windows-x64-portable.zip` and open `aero.exe`. Both builds are unsigned, so Windows SmartScreen may show a warning.
-2. Start a chat without a project (`Ctrl+Shift+N`) or open a project folder (`Ctrl+O`). Choose a built-in agent. Aero installs missing CLI tools on the first connection.
-3. [Sign in if prompted](docs/guide.md#agent-profiles-and-sign-in), then send a message.
-4. If the agent asks you to sign in, follow the prompts in the chat. Model access and quotas depend on your provider account.
+2. On first launch, [import from Zed](docs/guide.md#importing-from-zed) or start without importing. You can import later in **Settings → Import** (`Ctrl+,` then `Ctrl+6`).
+3. Open a migrated chat, start a chat without a project (`Ctrl+Shift+N`), or open a project folder (`Ctrl+O`). Choose a built-in agent. Aero installs missing CLI tools on the first connection.
+4. [Sign in if prompted](docs/guide.md#agent-profiles-and-sign-in), then send a message. Model access and quotas depend on your provider account.
 
-The folder icon next to Search opens the project menu, including recently closed projects. To hide a project without deleting its chats, right-click its name and choose **Close project**. You can reopen it from the menu even after restarting Aero.
+In **Chats**, use the folder-plus button beside Search to group projects. Choose a name, color and icon, then select projects or drag them into the folder. These folders only organize the sidebar; files stay where they are.
+
+The open-folder icon next to **New chat** opens the project menu, including recently closed projects. To hide a project without deleting its chats, right-click its name and choose **Close project**. Reopening it restores its chats and folder.
 
 Installed and portable builds automatically update from stable GitHub releases. Updates take effect the next time you open Aero. To turn off update checks, open **Settings → Updates** (`Ctrl+,` then `Ctrl+5`).
 
@@ -80,7 +83,7 @@ After building the release executable, compile `installer\Aero.iss` with [Inno S
 
 The installer, `Aero-*-windows-x64-setup.exe`, appears in `target\installer`. Uninstalling Aero from Windows Settings does not remove local chat history or settings.
 
-For automatic updates, publish a stable GitHub release tagged `v<version>` matching `Cargo.toml`. Attach `Aero-<version>-windows-x64-portable.zip` with the release `aero.exe` at the archive root. Aero requires the SHA-256 digest GitHub publishes for the asset.
+For automatic updates, publish a stable GitHub release tagged `v<version>` matching `Cargo.toml`. Attach `Aero-<version>-windows-x64-portable.zip` with the release `aero.exe` at the archive root. Include the [licenses](#license) and provide the corresponding source for the build. Aero requires the SHA-256 digest GitHub publishes for the asset.
 
 ## Local data
 
@@ -92,5 +95,7 @@ Aero stores skills in the `skills` subdirectory of its data directory. Import th
 
 ## License
 
-Aero is available under the [MIT License](LICENSE). The bundled [Inter](assets/fonts/OFL-Inter.txt) and [JetBrains Mono](assets/fonts/OFL-JetBrainsMono.txt) fonts use the SIL Open Font License.
+Aero's own source is available under the [MIT License](LICENSE). Windows builds link [TinyASR](https://github.com/dkaraush/tinyasr), licensed under the [GNU GPL version 3 or later](assets/LICENSE-TinyASR.txt). Distribution of the combined executable must comply with the GPL, including providing the license and corresponding source. Dictation downloads the [TinyASR speech model](https://github.com/dkaraush/tinyasr/tree/fe093cb214523821999dc66caca0a5ba0d87c07e/models) (GPL-3.0-or-later) and [Silero VAD](https://github.com/snakers4/silero-vad) (MIT) on first use.
+
+The bundled [Inter](assets/fonts/OFL-Inter.txt) and [JetBrains Mono](assets/fonts/OFL-JetBrainsMono.txt) fonts use the SIL Open Font License.
 Interface icons are from [Lucide](https://lucide.dev), distributed under the [ISC and MIT licenses](assets/fonts/LICENSE-Lucide.txt).
